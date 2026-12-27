@@ -1,0 +1,147 @@
+name: Parallel Batch Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Operation to run across all files in parallel"
+        type: choice
+        default: convert_video
+        options:
+          - convert_video
+          - convert_audio
+          - extract_audio
+          - extract_frames
+          - inspect_metadata
+      input_folder:
+        description: "Folder containing media files"
+        type: string
+        default: "input"
+      video_format:
+        description: "Target video format"
+        type: choice
+        default: "mp4"
+        options:
+          - mp4
+          - webm
+          - mkv
+          - mov
+          - avi
+          - gif
+          - webp_anim
+      audio_format:
+        description: "Target audio format"
+        type: choice
+        default: "mp3"
+        options:
+          - mp3
+          - m4a
+          - flac
+          - wav
+          - ogg
+          - opus
+          - alac
+      frame_mode:
+        description: "Frame mode (if operation is extract_frames)"
+        type: choice
+        default: "interval"
+        options:
+          - all
+          - interval
+          - count
+          - scene
+          - keyframes
+          - contact_sheet
+      frame_value:
+        description: "Frame parameter (interval seconds, count, threshold, or COLSxROWS)"
+        type: string
+        default: "5"
+
+jobs:
+  discover:
+    name: Discover media files
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.list.outputs.files }}
+      has_files: ${{ steps.list.outputs.has_files }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - id: list
+        run: |
+          JSON=$(find "${{ inputs.input_folder }}" -maxdepth 3 -type f \
+            \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \
+               -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \
+               -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \) \
+            | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "files=${JSON}" >> "$GITHUB_OUTPUT"
+          COUNT=$(echo "${JSON}" | jq 'length')
+          echo "Found ${COUNT} media file(s)"
+          if [ "${COUNT}" -gt 0 ]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  process:
+    name: Process ${{ matrix.file }}
+    needs: discover
+    if: needs.discover.outputs.has_files == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        file: ${{ fromJSON(needs.discover.outputs.files) }}
+    env:
+      VIDEO_FORMAT: ${{ inputs.video_format }}
+      VIDEO_CODEC: "libx264"
+      AUDIO_FORMAT: ${{ inputs.audio_format }}
+      AUDIO_CODEC: "aac"
+      ENCODING_PRESET: "medium"
+      QUALITY_CRF: "22"
+      RESOLUTION: "original"
+      FPS: "original"
+      AUDIO_BITRATE: "192k"
+      AUDIO_SAMPLE_RATE: "48000"
+      AUDIO_CHANNELS: "keep"
+      WEB_FASTSTART: "true"
+      GIF_PALETTE: "true"
+      GIF_FPS: "12"
+      GIF_WIDTH: "640"
+      FRAME_MODE: ${{ inputs.frame_mode }}
+      FRAME_VALUE: ${{ inputs.frame_value }}
+      FRAME_FORMAT: "png"
+      FRAME_JPEG_QUALITY: "2"
+      FRAME_SCALE_WIDTH: "original"
+      FRAME_NAMING: "sequential_timestamp"
+      FRAME_MANIFEST: "true"
+      STRIP_METADATA: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq zip
+      - name: Run operation
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "output"
+          OP="${{ inputs.operation }}"
+          if [ "${OP}" = "extract_frames" ]; then
+            ./scripts/extract_frames.sh "${{ matrix.file }}" "output/frames"
+          elif [ "${OP}" = "inspect_metadata" ]; then
+            ./scripts/inspect_media.sh "${{ matrix.file }}" "output"
+          else
+            ./scripts/convert_media.sh "${OP}" "${{ matrix.file }}" "output"
+          fi
+      - name: Upload per-file artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-${{ strategy.job-index }}
+          path: |
+            output/**
+            !output/.gitkeep
+          retention-days: 14

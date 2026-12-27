@@ -1,0 +1,337 @@
+name: Media Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Media operation to run"
+        required: true
+        type: choice
+        default: "convert_video"
+        options:
+          - convert_video
+          - convert_audio
+          - extract_audio
+          - extract_frames
+          - trim_clip
+          - concat_videos
+          - compress_size
+          - normalize_audio
+          - remove_silence
+          - add_watermark
+          - burn_subtitles
+          - change_speed
+          - rotate_flip_crop
+          - mute_or_replace_audio
+          - strip_metadata
+          - inspect_metadata
+          - generate_waveform
+          - generate_spectrogram
+      input_path:
+        description: "Input file or folder inside the repo"
+        required: false
+        type: string
+        default: "input"
+      source_url:
+        description: "Optional public HTTP(S) media URL to download before processing"
+        required: false
+        type: string
+        default: ""
+      video_format:
+        description: "Target video format (for video conversion)"
+        required: false
+        type: choice
+        default: "mp4"
+        options:
+          - mp4
+          - webm
+          - mkv
+          - mov
+          - avi
+          - gif
+          - webp_anim
+      audio_format:
+        description: "Target audio format (for audio conversion/extraction)"
+        required: false
+        type: choice
+        default: "mp3"
+        options:
+          - mp3
+          - m4a
+          - flac
+          - wav
+          - ogg
+          - opus
+          - alac
+      quality_crf:
+        description: "Video CRF quality (lower = higher quality, e.g. 18-28)"
+        required: false
+        type: string
+        default: "22"
+      resolution:
+        description: "Output resolution preset"
+        required: false
+        type: choice
+        default: "original"
+        options:
+          - original
+          - 3840x2160
+          - 2560x1440
+          - 1920x1080
+          - 1280x720
+          - 854x480
+          - 1080x1920
+          - 1080x1080
+      fps:
+        description: "Output frame rate cap"
+        required: false
+        type: choice
+        default: "original"
+        options:
+          - original
+          - "60"
+          - "30"
+          - "24"
+          - "15"
+          - "12"
+      audio_bitrate:
+        description: "Audio bitrate (for lossy formats)"
+        required: false
+        type: choice
+        default: "192k"
+        options:
+          - 64k
+          - 96k
+          - 128k
+          - 192k
+          - 256k
+          - 320k
+      frame_mode:
+        description: "Frame extraction strategy"
+        required: false
+        type: choice
+        default: "interval"
+        options:
+          - all
+          - interval
+          - count
+          - timestamps
+          - scene
+          - keyframes
+          - contact_sheet
+      frame_value:
+        description: "Seconds (interval), N (count), list (timestamps), 0.05-0.95 (scene), or COLSxROWS (contact_sheet)"
+        required: false
+        type: string
+        default: "5"
+      frame_format:
+        description: "Output image format for extracted frames"
+        required: false
+        type: choice
+        default: "png"
+        options:
+          - png
+          - jpg
+          - webp
+      frame_scale_width:
+        description: "Resize width for extracted frames (px)"
+        required: false
+        type: choice
+        default: "original"
+        options:
+          - original
+          - "1920"
+          - "1280"
+          - "960"
+          - "640"
+          - "480"
+      start_time:
+        description: "Optional start time (HH:MM:SS or seconds)"
+        required: false
+        type: string
+        default: ""
+      end_time:
+        description: "Optional end time (HH:MM:SS or seconds)"
+        required: false
+        type: string
+        default: ""
+      extra_param:
+        description: "Extra arg (target MB, speed e.g. 2.0, LUFS e.g. -14, rotate90/hflip/vflip/crop16x9/crop9x16, watermark text/path, or SRT path)"
+        required: false
+        type: string
+        default: ""
+      output_delivery:
+        description: "Where to publish processed media"
+        required: false
+        type: choice
+        default: "artifact_and_commit"
+        options:
+          - artifact
+          - release
+          - commit
+          - artifact_and_commit
+      zip_output:
+        description: "Bundle generated outputs into a single zip archive"
+        required: false
+        type: boolean
+        default: true
+      strip_metadata:
+        description: "Strip container/EXIF metadata for privacy"
+        required: false
+        type: boolean
+        default: false
+
+
+permissions:
+  contents: write
+
+jobs:
+  process-media:
+    name: Process Media Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      OPERATION: ${{ inputs.operation || 'convert_video' }}
+      INPUT_PATH: ${{ inputs.input_path || 'input' }}
+      OUTPUT_DIR: "output"
+      SOURCE_URL: ${{ inputs.source_url || '' }}
+      VIDEO_FORMAT: ${{ inputs.video_format || 'mp4' }}
+      VIDEO_CODEC: "libx264"
+      AUDIO_FORMAT: ${{ inputs.audio_format || 'mp3' }}
+      AUDIO_CODEC: "aac"
+      ENCODING_PRESET: "medium"
+      QUALITY_CRF: ${{ inputs.quality_crf || '22' }}
+      RESOLUTION: ${{ inputs.resolution || 'original' }}
+      FPS: ${{ inputs.fps || 'original' }}
+      AUDIO_BITRATE: ${{ inputs.audio_bitrate || '192k' }}
+      AUDIO_SAMPLE_RATE: "48000"
+      AUDIO_CHANNELS: "keep"
+      WEB_FASTSTART: "true"
+      GIF_PALETTE: "true"
+      GIF_FPS: "12"
+      GIF_WIDTH: "640"
+      FRAME_MODE: ${{ inputs.frame_mode || 'interval' }}
+      FRAME_VALUE: ${{ inputs.frame_value || '5' }}
+      FRAME_FORMAT: ${{ inputs.frame_format || 'png' }}
+      FRAME_JPEG_QUALITY: "2"
+      FRAME_SCALE_WIDTH: ${{ inputs.frame_scale_width || 'original' }}
+      FRAME_NAMING: "sequential_timestamp"
+      FRAME_MANIFEST: "true"
+      START_TIME: ${{ inputs.start_time || '' }}
+      END_TIME: ${{ inputs.end_time || '' }}
+      EXTRA_PARAM: ${{ inputs.extra_param || '' }}
+      DEFAULT_TARGET_MB: "25"
+      DEFAULT_LUFS: "-14"
+      DEFAULT_SPEED: "2"
+      STRIP_METADATA: ${{ inputs.strip_metadata || 'false' }}
+      ZIP_OUTPUT: ${{ inputs.zip_output || 'true' }}
+      DELIVERY: ${{ inputs.output_delivery || 'artifact_and_commit' }}
+      ENABLE_YTDLP: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install media tools (Ubuntu)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip curl
+
+      - name: Prepare scripts & directories
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "${OUTPUT_DIR}" "input"
+
+      - name: Fetch remote media URL (if provided)
+        if: ${{ env.SOURCE_URL != '' }}
+        run: |
+          ./scripts/fetch_input.sh "${SOURCE_URL}" "input"
+
+      - name: Run selected media operation
+        run: |
+          case "${OPERATION}" in
+            convert_video|convert_audio|extract_audio)
+              ./scripts/convert_media.sh "${OPERATION}" "${INPUT_PATH}" "${OUTPUT_DIR}"
+              ;;
+            extract_frames)
+              ./scripts/extract_frames.sh "${INPUT_PATH}" "${OUTPUT_DIR}/frames"
+              ;;
+            inspect_metadata)
+              ./scripts/inspect_media.sh "${INPUT_PATH}" "${OUTPUT_DIR}"
+              ;;
+            *)
+              ./scripts/extra_ops.sh "${OPERATION}" "${INPUT_PATH}" "${OUTPUT_DIR}"
+              ;;
+          esac
+
+      - name: Package zip archive (optional)
+        if: ${{ env.ZIP_OUTPUT == 'true' }}
+        run: |
+          if [ -d "${OUTPUT_DIR}" ] && [ -n "$(ls -A "${OUTPUT_DIR}" 2>/dev/null)" ]; then
+            STAMP="$(date -u +%Y%m%d-%H%M%S)"
+            ARCHIVE="${OUTPUT_DIR}/media-${OPERATION}-${STAMP}.zip"
+            (cd "${OUTPUT_DIR}" && zip -r -q "$(basename "${ARCHIVE}")" . -x "*.zip")
+            echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
+            echo "Created archive: ${ARCHIVE}"
+          fi
+
+      - name: Generate job summary report
+        run: |
+          {
+            echo "## Media Pipeline Summary"
+            echo ""
+            echo "- **Operation:** \`${OPERATION}\`"
+            echo "- **Input:** \`${INPUT_PATH}\`"
+            echo "- **Delivery:** \`${DELIVERY}\`"
+            echo ""
+            echo "### Output files"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | ---: |"
+            find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort | while read -r f; do
+              size="$(du -h "$f" | awk '{print $1}')"
+              echo "| \`$f\` | $size |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        if: ${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-${{ env.OPERATION }}-${{ github.run_number }}
+          path: |
+            ${{ env.OUTPUT_DIR }}/**
+            !${{ env.OUTPUT_DIR }}/.gitkeep
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Commit outputs back to repository
+        if: ${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${OUTPUT_DIR}"
+          if git diff --cached --quiet; then
+            echo "No new output files to commit."
+          else
+            git commit -m "chore(media): ${OPERATION} outputs [skip ci]"
+            git push
+          fi
+
+      - name: Publish GitHub Release asset
+        if: ${{ env.DELIVERY == 'release' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="media-${OPERATION}-run-${GITHUB_RUN_NUMBER}"
+          mapfile -t ASSETS < <(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No output assets to release."
+            exit 0
+          fi
+          gh release create "${TAG}" "${ASSETS[@]}" \
+            --title "Media Output: ${OPERATION} (#${GITHUB_RUN_NUMBER})" \
+            --notes "Automated output generated by MediaFlow workflow."

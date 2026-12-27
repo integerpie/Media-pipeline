@@ -1,0 +1,1544 @@
+import type { GeneratedFile, WorkflowConfig } from '../types/workflow';
+
+function safeSlug(input: string, fallback: string): string {
+  const cleaned = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || fallback;
+}
+
+export function getEnabledOperations(config: WorkflowConfig): string[] {
+  const ops = ['convert_video', 'convert_audio', 'extract_audio', 'extract_frames'];
+  const e = config.extras;
+  if (e.trim) ops.push('trim_clip');
+  if (e.concat) ops.push('concat_videos');
+  if (e.compressTargetSize) ops.push('compress_size');
+  if (e.loudnessNormalize) ops.push('normalize_audio');
+  if (e.silenceRemove) ops.push('remove_silence');
+  if (e.watermark) ops.push('add_watermark');
+  if (e.subtitlesBurn) ops.push('burn_subtitles');
+  if (e.speedChange) ops.push('change_speed');
+  if (e.rotateFlipCrop) ops.push('rotate_flip_crop');
+  if (e.muteOrReplaceAudio) ops.push('mute_or_replace_audio');
+  if (e.metadataStrip) ops.push('strip_metadata');
+  if (e.metadataReport) ops.push('inspect_metadata');
+  if (e.waveformSpectrogram) ops.push('generate_waveform', 'generate_spectrogram');
+  return ops;
+}
+
+export function getDispatchInputCount(config: WorkflowConfig): number {
+  let count = 17; // Core versatile menu inputs
+  if (config.extras.remoteUrlFetch) count += 1;
+  if (config.extras.metadataStrip) count += 1;
+  return count;
+}
+
+function defaultFrameValue(config: WorkflowConfig): string {
+  switch (config.frames.defaultMode) {
+    case 'all':
+      return '';
+    case 'interval':
+      return String(config.frames.intervalSeconds);
+    case 'count':
+      return String(config.frames.targetCount);
+    case 'timestamps':
+      return config.frames.timestampsList;
+    case 'scene':
+      return String(config.frames.sceneThreshold);
+    case 'keyframes':
+      return '';
+    case 'contact_sheet':
+      return `${config.frames.contactSheetCols}x${config.frames.contactSheetRows}`;
+  }
+}
+
+function generateMainWorkflowYaml(config: WorkflowConfig): string {
+  const ops = getEnabledOperations(config);
+  const videoFmts =
+    config.conversion.enabledVideoFormats.length > 0
+      ? config.conversion.enabledVideoFormats
+      : ['mp4'];
+  const audioFmts =
+    config.conversion.enabledAudioFormats.length > 0
+      ? config.conversion.enabledAudioFormats
+      : ['mp3'];
+
+  const safeVideoDefault = videoFmts.includes(config.conversion.defaultVideoFormat)
+    ? config.conversion.defaultVideoFormat
+    : videoFmts[0];
+  const safeAudioDefault = audioFmts.includes(config.conversion.defaultAudioFormat)
+    ? config.conversion.defaultAudioFormat
+    : audioFmts[0];
+
+  const indentList = (items: string[], spaces = 10) =>
+    items.map((i) => `${' '.repeat(spaces)}- ${i}`).join('\n');
+
+  const inputDir = config.inputDir.replace(/\/+$/, '') || 'input';
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+
+  const sourceUrlInput = config.extras.remoteUrlFetch
+    ? `      source_url:
+        description: "${config.extras.ytDlpSupport ? 'Optional HTTP(S) or yt-dlp URL to download before processing' : 'Optional public HTTP(S) media URL to download before processing'}"
+        required: false
+        type: string
+        default: ""
+`
+    : '';
+
+  const stripMetaInput = config.extras.metadataStrip
+    ? `      strip_metadata:
+        description: "Strip container/EXIF metadata for privacy"
+        required: false
+        type: boolean
+        default: ${!config.keepOriginalMetadata}
+`
+    : '';
+
+  const installExtraPkgs = config.extras.ytDlpSupport
+    ? `          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip curl python3-pip
+          python3 -m pip install --quiet --break-system-packages yt-dlp || true`
+    : `          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip curl`;
+
+  const macInstall = config.extras.ytDlpSupport
+    ? `          brew install ffmpeg jq zip yt-dlp`
+    : `          brew install ffmpeg jq zip`;
+
+  const installStep =
+    config.runnerOs === 'macos-latest'
+      ? `      - name: Install media tools (macOS)
+        run: |
+${macInstall}`
+      : `      - name: Install media tools (Ubuntu)
+        run: |
+${installExtraPkgs}`;
+
+  const needsWritePermission =
+    config.delivery === 'commit' ||
+    config.delivery === 'release' ||
+    config.delivery === 'artifact_and_commit';
+
+  const permissionsBlock = needsWritePermission
+    ? `permissions:
+  contents: write
+
+`
+    : `permissions:
+  contents: read
+
+`;
+
+  const onBlockParts: string[] = [];
+  if (config.triggers.manualMenu) {
+    onBlockParts.push(`  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Media operation to run"
+        required: true
+        type: choice
+        default: "${ops[0]}"
+        options:
+${indentList(ops)}
+      input_path:
+        description: "Input file or folder inside the repo"
+        required: false
+        type: string
+        default: "${inputDir}"
+${sourceUrlInput}      video_format:
+        description: "Target video format (for video conversion)"
+        required: false
+        type: choice
+        default: "${safeVideoDefault}"
+        options:
+${indentList(videoFmts)}
+      audio_format:
+        description: "Target audio format (for audio conversion/extraction)"
+        required: false
+        type: choice
+        default: "${safeAudioDefault}"
+        options:
+${indentList(audioFmts)}
+      quality_crf:
+        description: "Video CRF quality (lower = higher quality, e.g. 18-28)"
+        required: false
+        type: string
+        default: "${config.conversion.defaultCrf}"
+      resolution:
+        description: "Output resolution preset"
+        required: false
+        type: choice
+        default: "${config.conversion.defaultResolution}"
+        options:
+          - original
+          - 3840x2160
+          - 2560x1440
+          - 1920x1080
+          - 1280x720
+          - 854x480
+          - 1080x1920
+          - 1080x1080
+      fps:
+        description: "Output frame rate cap"
+        required: false
+        type: choice
+        default: "${config.conversion.defaultFps}"
+        options:
+          - original
+          - "60"
+          - "30"
+          - "24"
+          - "15"
+          - "12"
+      audio_bitrate:
+        description: "Audio bitrate (for lossy formats)"
+        required: false
+        type: choice
+        default: "${config.conversion.defaultAudioBitrate}"
+        options:
+          - 64k
+          - 96k
+          - 128k
+          - 192k
+          - 256k
+          - 320k
+      frame_mode:
+        description: "Frame extraction strategy"
+        required: false
+        type: choice
+        default: "${config.frames.defaultMode}"
+        options:
+          - all
+          - interval
+          - count
+          - timestamps
+          - scene
+          - keyframes
+          - contact_sheet
+      frame_value:
+        description: "Seconds (interval), N (count), list (timestamps), 0.05-0.95 (scene), or COLSxROWS (contact_sheet)"
+        required: false
+        type: string
+        default: "${defaultFrameValue(config)}"
+      frame_format:
+        description: "Output image format for extracted frames"
+        required: false
+        type: choice
+        default: "${config.frames.outputFormat}"
+        options:
+          - png
+          - jpg
+          - webp
+      frame_scale_width:
+        description: "Resize width for extracted frames (px)"
+        required: false
+        type: choice
+        default: "${config.frames.scaleWidth}"
+        options:
+          - original
+          - "1920"
+          - "1280"
+          - "960"
+          - "640"
+          - "480"
+      start_time:
+        description: "Optional start time (HH:MM:SS or seconds)"
+        required: false
+        type: string
+        default: "${config.frames.startTime}"
+      end_time:
+        description: "Optional end time (HH:MM:SS or seconds)"
+        required: false
+        type: string
+        default: "${config.frames.endTime}"
+      extra_param:
+        description: "Extra arg (target MB, speed e.g. 2.0, LUFS e.g. -14, rotate90/hflip/vflip/crop16x9/crop9x16, watermark text/path, or SRT path)"
+        required: false
+        type: string
+        default: ""
+      output_delivery:
+        description: "Where to publish processed media"
+        required: false
+        type: choice
+        default: "${config.delivery}"
+        options:
+          - artifact
+          - release
+          - commit
+          - artifact_and_commit
+      zip_output:
+        description: "Bundle generated outputs into a single zip archive"
+        required: false
+        type: boolean
+        default: ${config.frames.zipFrames}
+${stripMetaInput}`);
+  }
+
+  if (config.triggers.onRelease) {
+    onBlockParts.push(`  release:
+    types: [published]`);
+  }
+
+  return `name: ${config.workflowName}
+
+on:
+${onBlockParts.join('\n\n')}
+
+${permissionsBlock}jobs:
+  process-media:
+    name: Process Media Files
+    runs-on: ${config.runnerOs}
+    timeout-minutes: ${config.timeoutMinutes}
+
+    env:
+      OPERATION: \${{ inputs.operation || 'convert_video' }}
+      INPUT_PATH: \${{ inputs.input_path || '${inputDir}' }}
+      OUTPUT_DIR: "${outputDir}"
+      SOURCE_URL: \${{ inputs.source_url || '' }}
+      VIDEO_FORMAT: \${{ inputs.video_format || '${safeVideoDefault}' }}
+      VIDEO_CODEC: "${config.conversion.defaultVideoCodec}"
+      AUDIO_FORMAT: \${{ inputs.audio_format || '${safeAudioDefault}' }}
+      AUDIO_CODEC: "${config.conversion.defaultAudioCodec}"
+      ENCODING_PRESET: "${config.conversion.encodingPreset}"
+      QUALITY_CRF: \${{ inputs.quality_crf || '${config.conversion.defaultCrf}' }}
+      RESOLUTION: \${{ inputs.resolution || '${config.conversion.defaultResolution}' }}
+      FPS: \${{ inputs.fps || '${config.conversion.defaultFps}' }}
+      AUDIO_BITRATE: \${{ inputs.audio_bitrate || '${config.conversion.defaultAudioBitrate}' }}
+      AUDIO_SAMPLE_RATE: "${config.conversion.defaultSampleRate}"
+      AUDIO_CHANNELS: "${config.conversion.defaultChannels}"
+      WEB_FASTSTART: "${config.conversion.webFastStart}"
+      GIF_PALETTE: "${config.conversion.gifHighQualityPalette}"
+      GIF_FPS: "${config.conversion.gifFps}"
+      GIF_WIDTH: "${config.conversion.gifWidth}"
+      FRAME_MODE: \${{ inputs.frame_mode || '${config.frames.defaultMode}' }}
+      FRAME_VALUE: \${{ inputs.frame_value || '${defaultFrameValue(config)}' }}
+      FRAME_FORMAT: \${{ inputs.frame_format || '${config.frames.outputFormat}' }}
+      FRAME_JPEG_QUALITY: "${config.frames.jpegQuality}"
+      FRAME_SCALE_WIDTH: \${{ inputs.frame_scale_width || '${config.frames.scaleWidth}' }}
+      FRAME_NAMING: "${config.frames.namingPattern}"
+      FRAME_MANIFEST: "${config.frames.includeManifestJson}"
+      START_TIME: \${{ inputs.start_time || '' }}
+      END_TIME: \${{ inputs.end_time || '' }}
+      EXTRA_PARAM: \${{ inputs.extra_param || '' }}
+      DEFAULT_TARGET_MB: "${config.extras.defaultTargetSizeMb}"
+      DEFAULT_LUFS: "${config.extras.defaultLufs}"
+      DEFAULT_SPEED: "${config.extras.defaultSpeed}"
+      STRIP_METADATA: \${{ inputs.strip_metadata || '${!config.keepOriginalMetadata}' }}
+      ZIP_OUTPUT: \${{ inputs.zip_output || '${config.frames.zipFrames}' }}
+      DELIVERY: \${{ inputs.output_delivery || '${config.delivery}' }}
+      ENABLE_YTDLP: "${config.extras.ytDlpSupport}"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+${installStep}
+
+      - name: Prepare scripts & directories
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "\${OUTPUT_DIR}" "${inputDir}"
+
+${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provided)
+        if: \${{ env.SOURCE_URL != '' }}
+        run: |
+          ./scripts/fetch_input.sh "\${SOURCE_URL}" "${inputDir}"
+` : ''}
+      - name: Run selected media operation
+        run: |
+          case "\${OPERATION}" in
+            convert_video|convert_audio|extract_audio)
+              ./scripts/convert_media.sh "\${OPERATION}" "\${INPUT_PATH}" "\${OUTPUT_DIR}"
+              ;;
+            extract_frames)
+              ./scripts/extract_frames.sh "\${INPUT_PATH}" "\${OUTPUT_DIR}/frames"
+              ;;
+            inspect_metadata)
+              ./scripts/inspect_media.sh "\${INPUT_PATH}" "\${OUTPUT_DIR}"
+              ;;
+            *)
+              ./scripts/extra_ops.sh "\${OPERATION}" "\${INPUT_PATH}" "\${OUTPUT_DIR}"
+              ;;
+          esac
+
+      - name: Package zip archive (optional)
+        if: \${{ env.ZIP_OUTPUT == 'true' }}
+        run: |
+          if [ -d "\${OUTPUT_DIR}" ] && [ -n "$(ls -A "\${OUTPUT_DIR}" 2>/dev/null)" ]; then
+            STAMP="$(date -u +%Y%m%d-%H%M%S)"
+            ARCHIVE="\${OUTPUT_DIR}/media-\${OPERATION}-\${STAMP}.zip"
+            (cd "\${OUTPUT_DIR}" && zip -r -q "$(basename "\${ARCHIVE}")" . -x "*.zip")
+            echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
+            echo "Created archive: \${ARCHIVE}"
+          fi
+
+      - name: Generate job summary report
+        run: |
+          {
+            echo "## Media Pipeline Summary"
+            echo ""
+            echo "- **Operation:** \\\`\${OPERATION}\\\`"
+            echo "- **Input:** \\\`\${INPUT_PATH}\\\`"
+            echo "- **Delivery:** \\\`\${DELIVERY}\\\`"
+            echo ""
+            echo "### Output files"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | ---: |"
+            find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort | while read -r f; do
+              size="$(du -h "$f" | awk '{print $1}')"
+              echo "| \\\`$f\\\` | $size |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        if: \${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-\${{ env.OPERATION }}-\${{ github.run_number }}
+          path: |
+            \${{ env.OUTPUT_DIR }}/**
+            !\${{ env.OUTPUT_DIR }}/.gitkeep
+          retention-days: ${config.artifactRetentionDays}
+          if-no-files-found: warn
+
+      - name: Commit outputs back to repository
+        if: \${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "\${OUTPUT_DIR}"
+          if git diff --cached --quiet; then
+            echo "No new output files to commit."
+          else
+            git commit -m "chore(media): \${OPERATION} outputs [skip ci]"
+            git push
+          fi
+
+      - name: Publish GitHub Release asset
+        if: \${{ env.DELIVERY == 'release' }}
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          TAG="media-\${OPERATION}-run-\${GITHUB_RUN_NUMBER}"
+          mapfile -t ASSETS < <(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          if [ "\${#ASSETS[@]}" -eq 0 ]; then
+            echo "No output assets to release."
+            exit 0
+          fi
+          gh release create "\${TAG}" "\${ASSETS[@]}" \\
+            --title "Media Output: \${OPERATION} (#\${GITHUB_RUN_NUMBER})" \\
+            --notes "Automated output generated by MediaFlow workflow."
+`;
+}
+
+function generateAutoProcessYaml(config: WorkflowConfig): string {
+  const inputDir = config.inputDir.replace(/\/+$/, '') || 'input';
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+  return `name: Auto-Process Input Folder
+
+on:
+  push:
+    branches: [${config.defaultBranch}]
+    paths:
+      - "${inputDir}/**"
+      - "!${inputDir}/.gitkeep"
+      - "!${inputDir}/README.md"
+
+permissions:
+  contents: write
+
+jobs:
+  auto-convert:
+    name: Inspect & Convert New Media
+    runs-on: ${config.runnerOs}
+    timeout-minutes: ${Math.min(45, config.timeoutMinutes)}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          lfs: true
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip
+
+      - name: Find newly added or modified media files
+        id: changed
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "${outputDir}"
+          git diff --name-only --diff-filter=AM HEAD~1 HEAD -- "${inputDir}/" > /tmp/changed_files.txt || true
+          COUNT=$(wc -l < /tmp/changed_files.txt | tr -d ' ')
+          echo "count=\${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "Detected \${COUNT} changed file(s) in ${inputDir}/"
+          cat /tmp/changed_files.txt
+
+      - name: Inspect and convert changed files
+        if: steps.changed.outputs.count != '0'
+        env:
+          VIDEO_FORMAT: "${config.conversion.defaultVideoFormat}"
+          VIDEO_CODEC: "${config.conversion.defaultVideoCodec}"
+          AUDIO_FORMAT: "${config.conversion.defaultAudioFormat}"
+          AUDIO_CODEC: "${config.conversion.defaultAudioCodec}"
+          ENCODING_PRESET: "${config.conversion.encodingPreset}"
+          QUALITY_CRF: "${config.conversion.defaultCrf}"
+          RESOLUTION: "${config.conversion.defaultResolution}"
+          FPS: "${config.conversion.defaultFps}"
+          AUDIO_BITRATE: "${config.conversion.defaultAudioBitrate}"
+          AUDIO_SAMPLE_RATE: "${config.conversion.defaultSampleRate}"
+          AUDIO_CHANNELS: "${config.conversion.defaultChannels}"
+          WEB_FASTSTART: "${config.conversion.webFastStart}"
+          GIF_PALETTE: "${config.conversion.gifHighQualityPalette}"
+          GIF_FPS: "${config.conversion.gifFps}"
+          GIF_WIDTH: "${config.conversion.gifWidth}"
+          STRIP_METADATA: "${!config.keepOriginalMetadata}"
+        run: |
+          while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            case "\${file,,}" in
+              *.mp4|*.mov|*.mkv|*.webm|*.avi|*.m4v)
+                ./scripts/inspect_media.sh "$file" "${outputDir}"
+                ./scripts/convert_media.sh convert_video "$file" "${outputDir}"
+                ;;
+              *.mp3|*.wav|*.flac|*.m4a|*.ogg|*.opus|*.aac)
+                ./scripts/inspect_media.sh "$file" "${outputDir}"
+                ./scripts/convert_media.sh convert_audio "$file" "${outputDir}"
+                ;;
+            esac
+          done < /tmp/changed_files.txt
+
+      - name: Upload processed artifact
+        if: steps.changed.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-processed-\${{ github.run_number }}
+          path: |
+            ${outputDir}/**
+            !${outputDir}/.gitkeep
+          retention-days: ${config.artifactRetentionDays}
+`;
+}
+
+function generateBatchMatrixYaml(config: WorkflowConfig): string {
+  const inputDir = config.inputDir.replace(/\/+$/, '') || 'input';
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+  return `name: Parallel Batch Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Operation to run across all files in parallel"
+        type: choice
+        default: convert_video
+        options:
+          - convert_video
+          - convert_audio
+          - extract_audio
+          - extract_frames
+          - inspect_metadata
+      input_folder:
+        description: "Folder containing media files"
+        type: string
+        default: "${inputDir}"
+      video_format:
+        description: "Target video format"
+        type: choice
+        default: "${config.conversion.defaultVideoFormat}"
+        options:
+${config.conversion.enabledVideoFormats.map((f) => `          - ${f}`).join('\n')}
+      audio_format:
+        description: "Target audio format"
+        type: choice
+        default: "${config.conversion.defaultAudioFormat}"
+        options:
+${config.conversion.enabledAudioFormats.map((f) => `          - ${f}`).join('\n')}
+      frame_mode:
+        description: "Frame mode (if operation is extract_frames)"
+        type: choice
+        default: "${config.frames.defaultMode}"
+        options:
+          - all
+          - interval
+          - count
+          - scene
+          - keyframes
+          - contact_sheet
+      frame_value:
+        description: "Frame parameter (interval seconds, count, threshold, or COLSxROWS)"
+        type: string
+        default: "${defaultFrameValue(config)}"
+
+jobs:
+  discover:
+    name: Discover media files
+    runs-on: ubuntu-latest
+    outputs:
+      files: \${{ steps.list.outputs.files }}
+      has_files: \${{ steps.list.outputs.has_files }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - id: list
+        run: |
+          JSON=$(find "\${{ inputs.input_folder }}" -maxdepth 3 -type f \\
+            \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+               -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \\
+               -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \\) \\
+            | sort | jq -R -s -c 'split("\\n") | map(select(length > 0))')
+          echo "files=\${JSON}" >> "$GITHUB_OUTPUT"
+          COUNT=$(echo "\${JSON}" | jq 'length')
+          echo "Found \${COUNT} media file(s)"
+          if [ "\${COUNT}" -gt 0 ]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  process:
+    name: Process \${{ matrix.file }}
+    needs: discover
+    if: needs.discover.outputs.has_files == 'true'
+    runs-on: ${config.runnerOs}
+    timeout-minutes: ${config.timeoutMinutes}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        file: \${{ fromJSON(needs.discover.outputs.files) }}
+    env:
+      VIDEO_FORMAT: \${{ inputs.video_format }}
+      VIDEO_CODEC: "${config.conversion.defaultVideoCodec}"
+      AUDIO_FORMAT: \${{ inputs.audio_format }}
+      AUDIO_CODEC: "${config.conversion.defaultAudioCodec}"
+      ENCODING_PRESET: "${config.conversion.encodingPreset}"
+      QUALITY_CRF: "${config.conversion.defaultCrf}"
+      RESOLUTION: "${config.conversion.defaultResolution}"
+      FPS: "${config.conversion.defaultFps}"
+      AUDIO_BITRATE: "${config.conversion.defaultAudioBitrate}"
+      AUDIO_SAMPLE_RATE: "${config.conversion.defaultSampleRate}"
+      AUDIO_CHANNELS: "${config.conversion.defaultChannels}"
+      WEB_FASTSTART: "${config.conversion.webFastStart}"
+      GIF_PALETTE: "${config.conversion.gifHighQualityPalette}"
+      GIF_FPS: "${config.conversion.gifFps}"
+      GIF_WIDTH: "${config.conversion.gifWidth}"
+      FRAME_MODE: \${{ inputs.frame_mode }}
+      FRAME_VALUE: \${{ inputs.frame_value }}
+      FRAME_FORMAT: "${config.frames.outputFormat}"
+      FRAME_JPEG_QUALITY: "${config.frames.jpegQuality}"
+      FRAME_SCALE_WIDTH: "${config.frames.scaleWidth}"
+      FRAME_NAMING: "${config.frames.namingPattern}"
+      FRAME_MANIFEST: "${config.frames.includeManifestJson}"
+      STRIP_METADATA: "${!config.keepOriginalMetadata}"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq zip
+      - name: Run operation
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "${outputDir}"
+          OP="\${{ inputs.operation }}"
+          if [ "\${OP}" = "extract_frames" ]; then
+            ./scripts/extract_frames.sh "\${{ matrix.file }}" "${outputDir}/frames"
+          elif [ "\${OP}" = "inspect_metadata" ]; then
+            ./scripts/inspect_media.sh "\${{ matrix.file }}" "${outputDir}"
+          else
+            ./scripts/convert_media.sh "\${OP}" "\${{ matrix.file }}" "${outputDir}"
+          fi
+      - name: Upload per-file artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-\${{ strategy.job-index }}
+          path: |
+            ${outputDir}/**
+            !${outputDir}/.gitkeep
+          retention-days: ${config.artifactRetentionDays}
+`;
+}
+
+function generateConvertMediaScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+OPERATION="\${1:-convert_video}"
+INPUT_PATH="\${2:-input}"
+OUTPUT_DIR="\${3:-output}"
+
+VIDEO_FORMAT="\${VIDEO_FORMAT:-mp4}"
+VIDEO_CODEC="\${VIDEO_CODEC:-libx264}"
+AUDIO_FORMAT="\${AUDIO_FORMAT:-mp3}"
+AUDIO_CODEC="\${AUDIO_CODEC:-aac}"
+ENCODING_PRESET="\${ENCODING_PRESET:-medium}"
+QUALITY_CRF="\${QUALITY_CRF:-22}"
+RESOLUTION="\${RESOLUTION:-original}"
+FPS="\${FPS:-original}"
+AUDIO_BITRATE="\${AUDIO_BITRATE:-192k}"
+AUDIO_SAMPLE_RATE="\${AUDIO_SAMPLE_RATE:-keep}"
+AUDIO_CHANNELS="\${AUDIO_CHANNELS:-keep}"
+WEB_FASTSTART="\${WEB_FASTSTART:-true}"
+GIF_PALETTE="\${GIF_PALETTE:-true}"
+GIF_FPS="\${GIF_FPS:-12}"
+GIF_WIDTH="\${GIF_WIDTH:-640}"
+STRIP_METADATA="\${STRIP_METADATA:-false}"
+START_TIME="\${START_TIME:-}"
+END_TIME="\${END_TIME:-}"
+
+mkdir -p "\${OUTPUT_DIR}"
+
+collect_files() {
+  local target="$1"
+  local kind="$2"
+  if [ -f "\${target}" ]; then
+    printf '%s\\n' "\${target}"
+    return
+  fi
+  if [ ! -d "\${target}" ]; then
+    echo "Input path not found: \${target}" >&2
+    exit 1
+  fi
+  if [ "\${kind}" = "audio" ]; then
+    find "\${target}" -type f \\
+      \\( -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" -o -iname "*.m4a" \\
+         -o -iname "*.ogg" -o -iname "*.opus" -o -iname "*.aac" -o -iname "*.wma" \\) | sort
+  elif [ "\${kind}" = "extract_audio" ]; then
+    find "\${target}" -type f \\
+      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+         -o -iname "*.avi" -o -iname "*.m4v" -o -iname "*.flv" -o -iname "*.ts" \\) | sort
+  else
+    find "\${target}" -type f \\
+      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+         -o -iname "*.avi" -o -iname "*.m4v" -o -iname "*.flv" -o -iname "*.ts" -o -iname "*.gif" \\) | sort
+  fi
+}
+
+build_trim_args() {
+  TRIM_ARGS=()
+  if [ -n "\${START_TIME}" ]; then
+    TRIM_ARGS+=(-ss "\${START_TIME}")
+  fi
+  if [ -n "\${END_TIME}" ]; then
+    TRIM_ARGS+=(-to "\${END_TIME}")
+  fi
+}
+
+build_video_filters() {
+  VF_PARTS=()
+  if [ "\${RESOLUTION}" != "original" ] && [[ "\${RESOLUTION}" == *x* ]]; then
+    local w="\${RESOLUTION%x*}"
+    local h="\${RESOLUTION#*x}"
+    if [ "\${RESOLUTION}" = "1080x1920" ] || [ "\${RESOLUTION}" = "1080x1080" ]; then
+      VF_PARTS+=("scale=\${w}:\${h}:force_original_aspect_ratio=increase,crop=\${w}:\${h}")
+    else
+      VF_PARTS+=("scale=\${w}:\${h}:force_original_aspect_ratio=decrease")
+    fi
+  fi
+  if [ "\${FPS}" != "original" ]; then
+    VF_PARTS+=("fps=\${FPS}")
+  fi
+}
+
+convert_audio_file() {
+  local src="\$1"
+  local base
+  base="$(basename "\${src%.*}")"
+  local ext="\${AUDIO_FORMAT}"
+  local codec="aac"
+
+  case "\${AUDIO_FORMAT}" in
+    mp3)  codec="libmp3lame"; ext="mp3" ;;
+    m4a)  codec="aac";        ext="m4a" ;;
+    flac) codec="flac";       ext="flac" ;;
+    wav)  codec="pcm_s16le";  ext="wav" ;;
+    ogg)  codec="libvorbis";  ext="ogg" ;;
+    opus) codec="libopus";    ext="opus" ;;
+    alac) codec="alac";       ext="m4a" ;;
+  esac
+
+  local dst="\${OUTPUT_DIR}/\${base}.\${ext}"
+  local cmd=(ffmpeg -y -hide_banner -loglevel warning)
+  build_trim_args
+  cmd+=("\${TRIM_ARGS[@]}" -i "\${src}" -vn -c:a "\${codec}")
+
+  if [[ "\${AUDIO_FORMAT}" != "flac" && "\${AUDIO_FORMAT}" != "wav" && "\${AUDIO_FORMAT}" != "alac" ]]; then
+    cmd+=(-b:a "\${AUDIO_BITRATE}")
+  fi
+  if [ "\${AUDIO_SAMPLE_RATE}" != "keep" ]; then
+    cmd+=(-ar "\${AUDIO_SAMPLE_RATE}")
+  fi
+  if [ "\${AUDIO_CHANNELS}" != "keep" ]; then
+    cmd+=(-ac "\${AUDIO_CHANNELS}")
+  fi
+  if [ "\${STRIP_METADATA}" = "true" ]; then
+    cmd+=(-map_metadata -1)
+  fi
+  cmd+=("\${dst}")
+
+  echo "Audio: \${src} -> \${dst}"
+  "\${cmd[@]}"
+}
+
+convert_video_file() {
+  local src="\$1"
+  local base
+  base="$(basename "\${src%.*}")"
+  local ext="\${VIDEO_FORMAT}"
+  [ "\${VIDEO_FORMAT}" = "webp_anim" ] && ext="webp"
+  local dst="\${OUTPUT_DIR}/\${base}.\${ext}"
+
+  build_trim_args
+  local cmd=(ffmpeg -y -hide_banner -loglevel warning "\${TRIM_ARGS[@]}" -i "\${src}")
+
+  if [ "\${VIDEO_FORMAT}" = "gif" ]; then
+    local gvf="fps=\${GIF_FPS},scale=\${GIF_WIDTH}:-1:flags=lanczos"
+    if [ "\${GIF_PALETTE}" = "true" ]; then
+      gvf="\${gvf},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+    fi
+    cmd+=(-vf "\${gvf}" -loop 0 "\${dst}")
+    echo "GIF: \${src} -> \${dst}"
+    "\${cmd[@]}"
+    return
+  fi
+
+  if [ "\${VIDEO_FORMAT}" = "webp_anim" ]; then
+    cmd+=(-vf "fps=\${GIF_FPS},scale=\${GIF_WIDTH}:-1:flags=lanczos" -c:v libwebp -lossless 0 -q:v 75 -loop 0 -an "\${dst}")
+    echo "Animated WebP: \${src} -> \${dst}"
+    "\${cmd[@]}"
+    return
+  fi
+
+  build_video_filters
+  if [ "\${#VF_PARTS[@]}" -gt 0 ] && [ "\${VIDEO_CODEC}" != "copy" ]; then
+    local vf_joined
+    vf_joined="$(IFS=,; echo "\${VF_PARTS[*]}")"
+    cmd+=(-vf "\${vf_joined}")
+  fi
+
+  if [ "\${VIDEO_FORMAT}" = "webm" ]; then
+    local wc="libvpx-vp9"
+    [ "\${VIDEO_CODEC}" = "libaom-av1" ] && wc="libaom-av1"
+    cmd+=(-c:v "\${wc}" -crf "\${QUALITY_CRF}" -b:v 0 -c:a libopus -b:a "\${AUDIO_BITRATE}")
+  elif [ "\${VIDEO_FORMAT}" = "mov" ] && [ "\${VIDEO_CODEC}" = "prores_ks" ]; then
+    cmd+=(-c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le -c:a pcm_s16le)
+  elif [ "\${VIDEO_CODEC}" = "copy" ]; then
+    cmd+=(-c copy)
+  else
+    cmd+=(-c:v "\${VIDEO_CODEC}" -preset "\${ENCODING_PRESET}" -crf "\${QUALITY_CRF}")
+    if [ "\${VIDEO_CODEC}" = "libx264" ] || [ "\${VIDEO_CODEC}" = "libx265" ]; then
+      cmd+=(-pix_fmt yuv420p)
+    fi
+    cmd+=(-c:a "\${AUDIO_CODEC}" -b:a "\${AUDIO_BITRATE}")
+    [ "\${AUDIO_SAMPLE_RATE}" != "keep" ] && cmd+=(-ar "\${AUDIO_SAMPLE_RATE}")
+    [ "\${AUDIO_CHANNELS}" != "keep" ] && cmd+=(-ac "\${AUDIO_CHANNELS}")
+  fi
+
+  if [ "\${VIDEO_FORMAT}" = "mp4" ] && [ "\${WEB_FASTSTART}" = "true" ]; then
+    cmd+=(-movflags +faststart)
+  fi
+  if [ "\${STRIP_METADATA}" = "true" ]; then
+    cmd+=(-map_metadata -1)
+  fi
+  cmd+=("\${dst}")
+
+  echo "Video: \${src} -> \${dst}"
+  "\${cmd[@]}"
+}
+
+KIND="video"
+[ "\${OPERATION}" = "convert_audio" ] && KIND="audio"
+[ "\${OPERATION}" = "extract_audio" ] && KIND="extract_audio"
+
+mapfile -t FILES < <(collect_files "\${INPUT_PATH}" "\${KIND}")
+if [ "\${#FILES[@]}" -eq 0 ]; then
+  echo "No matching media files found in \${INPUT_PATH}"
+  exit 1
+fi
+
+for f in "\${FILES[@]}"; do
+  if [ "\${OPERATION}" = "convert_video" ]; then
+    convert_video_file "\${f}"
+  else
+    convert_audio_file "\${f}"
+  fi
+done
+`;
+}
+
+function generateExtractFramesScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT_PATH="\${1:-input}"
+OUT_ROOT="\${2:-output/frames}"
+
+FRAME_MODE="\${FRAME_MODE:-interval}"
+FRAME_VALUE="\${FRAME_VALUE:-5}"
+FRAME_FORMAT="\${FRAME_FORMAT:-png}"
+FRAME_JPEG_QUALITY="\${FRAME_JPEG_QUALITY:-2}"
+FRAME_SCALE_WIDTH="\${FRAME_SCALE_WIDTH:-original}"
+FRAME_NAMING="\${FRAME_NAMING:-sequential_timestamp}"
+FRAME_MANIFEST="\${FRAME_MANIFEST:-true}"
+START_TIME="\${START_TIME:-}"
+END_TIME="\${END_TIME:-}"
+
+mkdir -p "\${OUT_ROOT}"
+
+collect_videos() {
+  local target="\$1"
+  if [ -f "\${target}" ]; then
+    printf '%s\\n' "\${target}"
+    return
+  fi
+  find "\${target}" -type f \\
+    \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+       -o -iname "*.avi" -o -iname "*.m4v" -o -iname "*.flv" -o -iname "*.ts" \\) | sort
+}
+
+quality_args() {
+  if [ "\${FRAME_FORMAT}" = "jpg" ]; then
+    printf '%s\\n' "-q:v" "\${FRAME_JPEG_QUALITY}"
+  elif [ "\${FRAME_FORMAT}" = "webp" ]; then
+    local q=$(( 100 - FRAME_JPEG_QUALITY * 4 ))
+    [ "\${q}" -lt 15 ] && q=15
+    printf '%s\\n' "-q:v" "\${q}"
+  else
+    printf '%s\\n' "-compression_level" "3"
+  fi
+}
+
+extract_one() {
+  local src="\$1"
+  local base
+  base="$(basename "\${src%.*}")"
+  local dest="\${OUT_ROOT}/\${base}"
+  mkdir -p "\${dest}"
+
+  local duration
+  duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "\${src}" || echo "0")"
+  if [ -z "\${duration}" ] || [ "\${duration}" = "N/A" ]; then
+    duration="0"
+  fi
+
+  local trim_args=()
+  [ -n "\${START_TIME}" ] && trim_args+=(-ss "\${START_TIME}")
+  [ -n "\${END_TIME}" ] && trim_args+=(-to "\${END_TIME}")
+
+  local scale_suffix=""
+  if [ "\${FRAME_SCALE_WIDTH}" != "original" ]; then
+    scale_suffix=",scale=\${FRAME_SCALE_WIDTH}:-1"
+  fi
+
+  mapfile -t QARGS < <(quality_args)
+  local pattern="\${dest}/\${base}_%05d.\${FRAME_FORMAT}"
+
+  echo "Extracting (\${FRAME_MODE}) from \${src} [duration=\${duration}s] -> \${dest}/"
+
+  case "\${FRAME_MODE}" in
+    all)
+      if [ "\${FRAME_SCALE_WIDTH}" != "original" ]; then
+        ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+          -vf "scale=\${FRAME_SCALE_WIDTH}:-1" -vsync 0 "\${QARGS[@]}" "\${pattern}"
+      else
+        ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+          -vsync 0 "\${QARGS[@]}" "\${pattern}"
+      fi
+      ;;
+
+    interval)
+      local step="\${FRAME_VALUE:-5}"
+      ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+        -vf "fps=1/\${step}\${scale_suffix}" "\${QARGS[@]}" "\${pattern}"
+      ;;
+
+    count)
+      local n="\${FRAME_VALUE:-12}"
+      local fps_val
+      fps_val="$(awk -v d="\${duration}" -v n="\${n}" 'BEGIN { if (d <= 0) d = 1; printf "%.6f", n / d }')"
+      ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+        -vf "fps=\${fps_val}\${scale_suffix}" -frames:v "\${n}" "\${QARGS[@]}" "\${pattern}"
+      ;;
+
+    timestamps)
+      local idx=1
+      IFS=',' read -ra TS_ARRAY <<< "\${FRAME_VALUE}"
+      for raw_ts in "\${TS_ARRAY[@]}"; do
+        local ts
+        ts="$(echo "\${raw_ts}" | xargs)"
+        [ -z "\${ts}" ] && continue
+        local safe_ts="\${ts//:/-}"
+        local out_file
+        if [ "\${FRAME_NAMING}" = "timestamp" ]; then
+          out_file="\${dest}/\${base}_\${safe_ts}.\${FRAME_FORMAT}"
+        else
+          out_file="\${dest}/\${base}_$(printf '%04d' "\${idx}")_\${safe_ts}.\${FRAME_FORMAT}"
+        fi
+        local vf_opt=()
+        [ "\${FRAME_SCALE_WIDTH}" != "original" ] && vf_opt=(-vf "scale=\${FRAME_SCALE_WIDTH}:-1")
+        ffmpeg -y -hide_banner -loglevel warning -ss "\${ts}" -i "\${src}" \\
+          -frames:v 1 "\${vf_opt[@]}" "\${QARGS[@]}" "\${out_file}"
+        idx=$((idx + 1))
+      done
+      ;;
+
+    scene)
+      local threshold="\${FRAME_VALUE:-0.35}"
+      ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+        -vf "select='gt(scene\\,\${threshold})'\${scale_suffix}" -vsync vfr "\${QARGS[@]}" "\${pattern}"
+      ;;
+
+    keyframes)
+      local vf_opt=()
+      [ "\${FRAME_SCALE_WIDTH}" != "original" ] && vf_opt=(-vf "scale=\${FRAME_SCALE_WIDTH}:-1")
+      ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -skip_frame nokey -i "\${src}" \\
+        "\${vf_opt[@]}" -vsync vfr "\${QARGS[@]}" "\${pattern}"
+      ;;
+
+    contact_sheet)
+      local grid="\${FRAME_VALUE:-4x3}"
+      local cols="\${grid%x*}"
+      local rows="\${grid#*x}"
+      local total=$((cols * rows))
+      local cell_w="\${FRAME_SCALE_WIDTH}"
+      [ "\${cell_w}" = "original" ] && cell_w="480"
+      local step_fps
+      step_fps="$(awk -v d="\${duration}" -v n="\${total}" 'BEGIN { if (d <= 0) d = 1; printf "%.6f", n / d }')"
+      ffmpeg -y -hide_banner -loglevel warning "\${trim_args[@]}" -i "\${src}" \\
+        -vf "fps=\${step_fps},scale=\${cell_w}:-1,tile=\${cols}x\${rows}:padding=4:margin=8" \\
+        -frames:v 1 "\${QARGS[@]}" "\${dest}/\${base}_contact_sheet.\${FRAME_FORMAT}"
+      ;;
+
+    *)
+      echo "Unknown FRAME_MODE: \${FRAME_MODE}" >&2
+      exit 1
+      ;;
+  esac
+
+  if [ "\${FRAME_MANIFEST}" = "true" ]; then
+    local count
+    count="$(find "\${dest}" -maxdepth 1 -type f -name "*.\${FRAME_FORMAT}" | wc -l | tr -d ' ')"
+    jq -n \\
+      --arg source "\${src}" \\
+      --arg mode "\${FRAME_MODE}" \\
+      --arg value "\${FRAME_VALUE}" \\
+      --arg format "\${FRAME_FORMAT}" \\
+      --arg duration "\${duration}" \\
+      --argjson frameCount "\${count}" \\
+      --argjson files "$(find "\${dest}" -maxdepth 1 -type f -name "*.\${FRAME_FORMAT}" | sort | jq -R . | jq -s .)" \\
+      '{source: $source, mode: $mode, parameter: $value, format: $format, durationSeconds: ($duration | tonumber), frameCount: $frameCount, files: $files}' \\
+      > "\${dest}/manifest.json"
+  fi
+}
+
+mapfile -t VIDEOS < <(collect_videos "\${INPUT_PATH}")
+if [ "\${#VIDEOS[@]}" -eq 0 ]; then
+  echo "No video files found in \${INPUT_PATH}" >&2
+  exit 1
+fi
+
+for v in "\${VIDEOS[@]}"; do
+  extract_one "\${v}"
+done
+`;
+}
+
+function generateExtraOpsScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+OPERATION="\${1}"
+INPUT_PATH="\${2:-input}"
+OUTPUT_DIR="\${3:-output}"
+START_TIME="\${START_TIME:-}"
+END_TIME="\${END_TIME:-}"
+EXTRA_PARAM="\${EXTRA_PARAM:-}"
+DEFAULT_TARGET_MB="\${DEFAULT_TARGET_MB:-25}"
+DEFAULT_LUFS="\${DEFAULT_LUFS:--14}"
+DEFAULT_SPEED="\${DEFAULT_SPEED:-2}"
+
+mkdir -p "\${OUTPUT_DIR}"
+
+first_media_file() {
+  if [ -f "\${INPUT_PATH}" ]; then
+    echo "\${INPUT_PATH}"
+  else
+    find "\${INPUT_PATH}" -type f \\
+      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+         -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \\
+         -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \\) | sort | head -n 1
+  fi
+}
+
+# Build chained atempo filters for speeds outside [0.5, 2.0]
+build_atempo_chain() {
+  local s="\$1"
+  awk -v speed="\${s}" 'BEGIN {
+    rem = speed + 0;
+    if (rem <= 0) rem = 1;
+    out = "";
+    while (rem > 2.0) {
+      out = out (out ? "," : "") "atempo=2.0";
+      rem /= 2.0;
+    }
+    while (rem < 0.5) {
+      out = out (out ? "," : "") "atempo=0.5";
+      rem /= 0.5;
+    }
+    out = out (out ? "," : "") sprintf("atempo=%.4f", rem);
+    print out;
+  }'
+}
+
+case "\${OPERATION}" in
+  trim_clip)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    EXT="\${SRC##*.}"
+    ARGS=()
+    [ -n "\${START_TIME}" ] && ARGS+=(-ss "\${START_TIME}")
+    [ -n "\${END_TIME}" ] && ARGS+=(-to "\${END_TIME}")
+    ffmpeg -y -hide_banner -loglevel warning "\${ARGS[@]}" -i "\${SRC}" -c copy "\${OUTPUT_DIR}/\${BASE}_clip.\${EXT}"
+    ;;
+
+  concat_videos)
+    LIST_FILE="/tmp/concat_list.txt"
+    : > "\${LIST_FILE}"
+    while IFS= read -r f; do
+      printf "file '%s'\\n" "$(realpath "\${f}")" >> "\${LIST_FILE}"
+    done < <(find "\${INPUT_PATH}" -maxdepth 2 -type f \\
+      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\) | sort)
+    if [ ! -s "\${LIST_FILE}" ]; then
+      echo "No video files found to concatenate in \${INPUT_PATH}" >&2
+      exit 1
+    fi
+    ffmpeg -y -hide_banner -loglevel warning -f concat -safe 0 -i "\${LIST_FILE}" \\
+      -c copy "\${OUTPUT_DIR}/merged.mp4" || \\
+    ffmpeg -y -hide_banner -loglevel warning -f concat -safe 0 -i "\${LIST_FILE}" \\
+      -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 192k "\${OUTPUT_DIR}/merged.mp4"
+    ;;
+
+  compress_size)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    TARGET_MB="\${EXTRA_PARAM:-\${DEFAULT_TARGET_MB}}"
+    DURATION="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "\${SRC}")"
+    AUDIO_KBPS=128
+    TOTAL_KBPS="$(awk -v mb="\${TARGET_MB}" -v d="\${DURATION}" 'BEGIN { printf "%d", (mb * 8192) / d }')"
+    VIDEO_KBPS=$(( TOTAL_KBPS - AUDIO_KBPS ))
+    [ "\${VIDEO_KBPS}" -lt 120 ] && VIDEO_KBPS=120
+    echo "2-pass compressing \${SRC} -> target \${TARGET_MB}MB (video=\${VIDEO_KBPS}k, audio=\${AUDIO_KBPS}k)"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -c:v libx264 -b:v "\${VIDEO_KBPS}k" -pass 1 -an -f null /dev/null
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -c:v libx264 -b:v "\${VIDEO_KBPS}k" -pass 2 -pix_fmt yuv420p \\
+      -c:a aac -b:a "\${AUDIO_KBPS}k" -movflags +faststart "\${OUTPUT_DIR}/\${BASE}_\${TARGET_MB}mb.mp4"
+    rm -f ffmpeg2pass-*.log ffmpeg2pass-*.log.mbtree
+    ;;
+
+  normalize_audio)
+    LUFS="\${EXTRA_PARAM:-\${DEFAULT_LUFS}}"
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    EXT="\${SRC##*.}"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -af "loudnorm=I=\${LUFS}:TP=-1.5:LRA=11" \\
+      -c:v copy "\${OUTPUT_DIR}/\${BASE}_normalized.\${EXT}"
+    ;;
+
+  remove_silence)
+    THRESH="\${EXTRA_PARAM:--35dB}"
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    EXT="\${SRC##*.}"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -af "silenceremove=start_periods=1:start_silence=0.3:start_threshold=\${THRESH}:stop_periods=-1:stop_silence=0.5:stop_threshold=\${THRESH}" \\
+      "\${OUTPUT_DIR}/\${BASE}_trimmed_silence.\${EXT}"
+    ;;
+
+  add_watermark)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    PARAM="\${EXTRA_PARAM:-Watermarked}"
+    if [ -f "\${PARAM}" ]; then
+      ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -i "\${PARAM}" \\
+        -filter_complex "[1:v]format=rgba,colorchannelmixer=aa=0.75[wm];[0:v][wm]overlay=W-w-20:H-h-20" \\
+        -c:a copy "\${OUTPUT_DIR}/\${BASE}_watermarked.mp4"
+    else
+      ESCAPED="\${PARAM//:/\\:}"
+      ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+        -vf "drawtext=text='\${ESCAPED}':x=w-tw-24:y=h-th-24:fontsize=28:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8" \\
+        -c:a copy "\${OUTPUT_DIR}/\${BASE}_watermarked.mp4"
+    fi
+    ;;
+
+  burn_subtitles)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    SUB="\${EXTRA_PARAM:-}"
+    if [ -z "\${SUB}" ]; then
+      SUB="$(find "\${INPUT_PATH}" -type f \\( -iname "*.srt" -o -iname "*.ass" -o -iname "*.vtt" \\) | head -n 1 || true)"
+    fi
+    if [ -z "\${SUB}" ] || [ ! -f "\${SUB}" ]; then
+      echo "No subtitle file found. Pass path via extra_param or place .srt/.ass in input/." >&2
+      exit 1
+    fi
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -vf "subtitles='\${SUB}'" -c:a copy "\${OUTPUT_DIR}/\${BASE}_subtitled.mp4"
+    ;;
+
+  change_speed)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    SPEED="\${EXTRA_PARAM:-\${DEFAULT_SPEED}}"
+    PTS="$(awk -v s="\${SPEED}" 'BEGIN { printf "%.6f", 1 / s }')"
+    ATEMPO="$(build_atempo_chain "\${SPEED}")"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -filter_complex "[0:v]setpts=\${PTS}*PTS[v];[0:a]\${ATEMPO}[a]" \\
+      -map "[v]" -map "[a]" -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p \\
+      "\${OUTPUT_DIR}/\${BASE}_\${SPEED}x.mp4"
+    ;;
+
+  rotate_flip_crop)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    MODE="\${EXTRA_PARAM:-rotate90}"
+    case "\${MODE}" in
+      rotate90)  VF="transpose=1" ;;
+      rotate180) VF="transpose=2,transpose=2" ;;
+      rotate270) VF="transpose=2" ;;
+      hflip)     VF="hflip" ;;
+      vflip)     VF="vflip" ;;
+      crop16x9)  VF="crop=ih*16/9:ih" ;;
+      crop9x16)  VF="crop=ih*9/16:ih" ;;
+      crop1x1)   VF="crop=min(iw\\,ih):min(iw\\,ih)" ;;
+      *) echo "Unsupported rotate_flip_crop mode: \${MODE}" >&2; exit 1 ;;
+    esac
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -vf "\${VF}" \\
+      -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p -c:a copy \\
+      "\${OUTPUT_DIR}/\${BASE}_\${MODE}.mp4"
+    ;;
+
+  mute_or_replace_audio)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    if [ -n "\${EXTRA_PARAM}" ] && [ -f "\${EXTRA_PARAM}" ]; then
+      ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -i "\${EXTRA_PARAM}" \\
+        -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest \\
+        "\${OUTPUT_DIR}/\${BASE}_replaced_audio.mp4"
+    else
+      ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+        -c:v copy -an "\${OUTPUT_DIR}/\${BASE}_muted.mp4"
+    fi
+    ;;
+
+  strip_metadata)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    EXT="\${SRC##*.}"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -map_metadata -1 -c copy "\${OUTPUT_DIR}/\${BASE}_clean.\${EXT}"
+    ;;
+
+  generate_waveform)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -filter_complex "showwavespic=s=1600x400:colors=#2563eb" -frames:v 1 \\
+      "\${OUTPUT_DIR}/\${BASE}_waveform.png"
+    ;;
+
+  generate_spectrogram)
+    SRC="$(first_media_file)"
+    BASE="$(basename "\${SRC%.*}")"
+    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+      -lavfi "showspectrumpic=s=1600x600:mode=combined:color=intensity" \\
+      "\${OUTPUT_DIR}/\${BASE}_spectrogram.png"
+    ;;
+
+  *)
+    echo "Unknown operation: \${OPERATION}" >&2
+    exit 1
+    ;;
+esac
+`;
+}
+
+function generateInspectScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT_PATH="\${1:-input}"
+OUTPUT_DIR="\${2:-output}"
+mkdir -p "\${OUTPUT_DIR}"
+
+probe_one() {
+  local f="\$1"
+  local base
+  base="$(basename "\${f%.*}")"
+  local json_out="\${OUTPUT_DIR}/\${base}_metadata.json"
+
+  ffprobe -v quiet -print_format json -show_format -show_streams "\${f}" > "\${json_out}"
+
+  if [ -n "\${GITHUB_STEP_SUMMARY:-}" ]; then
+    local fmt dur size vres vcodec acodec
+    fmt="$(jq -r '.format.format_name // "n/a"' "\${json_out}")"
+    dur="$(jq -r '.format.duration // "0"' "\${json_out}")"
+    size="$(jq -r '.format.size // "0"' "\${json_out}")"
+    vcodec="$(jq -r '(.streams[] | select(.codec_type=="video") | .codec_name) // "none"' "\${json_out}" | head -n1)"
+    vres="$(jq -r '(.streams[] | select(.codec_type=="video") | "\\(.width)x\\(.height)") // "none"' "\${json_out}" | head -n1)"
+    acodec="$(jq -r '(.streams[] | select(.codec_type=="audio") | .codec_name) // "none"' "\${json_out}" | head -n1)"
+    {
+      echo "### Probe: \\\`\${f}\\\`"
+      echo "| Format | Duration (s) | Bytes | Video | Resolution | Audio |"
+      echo "| --- | ---: | ---: | --- | --- | --- |"
+      echo "| \${fmt} | \${dur} | \${size} | \${vcodec} | \${vres} | \${acodec} |"
+      echo ""
+    } >> "\${GITHUB_STEP_SUMMARY}"
+  fi
+  echo "Wrote metadata report: \${json_out}"
+}
+
+if [ -f "\${INPUT_PATH}" ]; then
+  probe_one "\${INPUT_PATH}"
+else
+  while IFS= read -r file; do
+    probe_one "\${file}"
+  done < <(find "\${INPUT_PATH}" -type f \\
+    \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+       -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \\
+       -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \\) | sort)
+fi
+`;
+}
+
+function generateFetchInputScript(enableYtDlp: boolean): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+URL="\${1:-}"
+DEST_DIR="\${2:-input}"
+mkdir -p "\${DEST_DIR}"
+
+if [ -z "\${URL}" ]; then
+  exit 0
+fi
+
+if [[ "\${URL}" != http://* && "\${URL}" != https://* ]]; then
+  echo "Only http:// and https:// URLs are supported." >&2
+  exit 1
+fi
+
+${
+  enableYtDlp
+    ? `if command -v yt-dlp >/dev/null 2>&1; then
+  echo "Downloading with yt-dlp: \${URL}"
+  if yt-dlp --no-playlist -o "\${DEST_DIR}/%(title).80s.%(ext)s" "\${URL}"; then
+    exit 0
+  fi
+  echo "yt-dlp failed, falling back to curl..."
+fi
+`
+    : ''
+}
+FILENAME="$(basename "\${URL%%\?*}")"
+if [ -z "\${FILENAME}" ] || [ "\${FILENAME}" = "/" ]; then
+  FILENAME="remote_media_$(date +%s).mp4"
+fi
+
+echo "Downloading via curl: \${URL} -> \${DEST_DIR}/\${FILENAME}"
+curl -fSL --retry 3 -o "\${DEST_DIR}/\${FILENAME}" "\${URL}"
+`;
+}
+
+function generateReadme(config: WorkflowConfig): string {
+  const ops = getEnabledOperations(config);
+  return `# ${config.repoName}
+
+Ready-to-push GitHub Actions media processing repository generated with **MediaFlow**.
+
+## Included Workflows
+
+- **\`.github/workflows/${config.workflowFileName}\`** — Unified menu-driven workflow (\`Actions -> ${config.workflowName} -> Run workflow\`).
+${config.triggers.onPushToInput ? `- **\`.github/workflows/auto-process.yml\`** — Automatically inspects and converts files pushed into \`${config.inputDir}/\`.` : ''}
+${config.triggers.parallelMatrixWorkflow ? `- **\`.github/workflows/batch-matrix.yml\`** — Parallel matrix fan-out to process many files simultaneously.` : ''}
+
+## Available Menu Operations (${ops.length})
+
+${ops.map((o) => `- \`${o}\``).join('\n')}
+
+## Frame Extraction Modes
+
+Run \`extract_frames\` and choose any \`frame_mode\`:
+
+| Mode | \`frame_value\` example | Behavior |
+| --- | --- | --- |
+| \`all\` | *(empty)* | Extracts every frame from the video (or trimmed range) |
+| \`interval\` | \`5\` or \`0.5\` | Extracts 1 frame every *N* seconds |
+| \`count\` | \`24\` | Extracts *N* evenly spaced frames across the video |
+| \`timestamps\` | \`00:00:03, 00:00:15, 00:01:02\` | Extracts exact frames at each timestamp |
+| \`scene\` | \`0.35\` | Extracts frames on scene changes (0.05 = sensitive, 0.9 = hard cuts) |
+| \`keyframes\` | *(empty)* | Fast extraction of I-frames only |
+| \`contact_sheet\` | \`4x3\` | Generates a tiled thumbnail preview grid |
+
+## Supported Formats
+
+- **Video:** ${config.conversion.enabledVideoFormats.join(', ')}
+- **Audio:** ${config.conversion.enabledAudioFormats.join(', ')}
+
+## Quick Start
+
+1. Create a new GitHub repository named \`${config.repoName}\`.
+2. Push these files:
+   \`\`\`bash
+   git init
+   git add .
+   git commit -m "feat: add media processing workflows"
+   git branch -M ${config.defaultBranch}
+   git remote add origin https://github.com/<your-username>/${config.repoName}.git
+   git push -u origin ${config.defaultBranch}
+   \`\`\`
+3. Drop media files into \`${config.inputDir}/\` (or pass a URL via \`source_url\` if enabled).
+4. Open the **Actions** tab, select **${config.workflowName}**, click **Run workflow**, and pick your operation from the menu.
+
+## Tip for Large Media Files
+
+For videos larger than 100 MB, either enable **Git LFS** (\`git lfs track "*.mp4"\`), store source clips in **GitHub Releases**, or supply a direct URL via the \`source_url\` input.
+`;
+}
+
+function generateGitignore(config: WorkflowConfig): string {
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+  return `# Temporary & OS files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+ffmpeg2pass-*.log
+ffmpeg2pass-*.log.mbtree
+
+# Optional local test outputs (comment out if committing outputs)
+# ${outputDir}/*
+!${outputDir}/.gitkeep
+`;
+}
+
+export function generateRepositoryFiles(config: WorkflowConfig): GeneratedFile[] {
+  const workflowFile = safeSlug(config.workflowFileName, 'media-pipeline.yml');
+  const ensuredYaml = workflowFile.endsWith('.yml') || workflowFile.endsWith('.yaml')
+    ? workflowFile
+    : `${workflowFile}.yml`;
+
+  const inputDir = config.inputDir.replace(/\/+$/, '') || 'input';
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+
+  const files: GeneratedFile[] = [
+    {
+      path: `.github/workflows/${ensuredYaml}`,
+      language: 'yaml',
+      content: generateMainWorkflowYaml({ ...config, workflowFileName: ensuredYaml }),
+      description: 'Unified interactive menu workflow for all enabled media operations.',
+    },
+  ];
+
+  if (config.triggers.onPushToInput) {
+    files.push({
+      path: '.github/workflows/auto-process.yml',
+      language: 'yaml',
+      content: generateAutoProcessYaml(config),
+      description: `Automatically inspects and converts new media pushed to ${inputDir}/.`,
+    });
+  }
+
+  if (config.triggers.parallelMatrixWorkflow) {
+    files.push({
+      path: '.github/workflows/batch-matrix.yml',
+      language: 'yaml',
+      content: generateBatchMatrixYaml(config),
+      description: 'Parallel matrix runner that fans out across multiple media files at once.',
+    });
+  }
+
+  files.push(
+    {
+      path: 'scripts/convert_media.sh',
+      language: 'bash',
+      content: generateConvertMediaScript(),
+      executable: true,
+      description: 'Versatile FFmpeg video, GIF, WebP, and audio converter script.',
+    },
+    {
+      path: 'scripts/extract_frames.sh',
+      language: 'bash',
+      content: generateExtractFramesScript(),
+      executable: true,
+      description: 'All-mode frame extractor with JSON manifest output.',
+    },
+    {
+      path: 'scripts/extra_ops.sh',
+      language: 'bash',
+      content: generateExtraOpsScript(),
+      executable: true,
+      description: 'Trim, concat, 2-pass compress, loudnorm, silence trim, watermark, subtitles, speed, crop, and waveforms.',
+    },
+    {
+      path: 'scripts/inspect_media.sh',
+      language: 'bash',
+      content: generateInspectScript(),
+      executable: true,
+      description: 'Writes ffprobe JSON metadata and GitHub Step Summary Markdown tables.',
+    }
+  );
+
+  if (config.extras.remoteUrlFetch) {
+    files.push({
+      path: 'scripts/fetch_input.sh',
+      language: 'bash',
+      content: generateFetchInputScript(config.extras.ytDlpSupport),
+      executable: true,
+      description: 'Downloads remote media files via curl or optional yt-dlp.',
+    });
+  }
+
+  files.push(
+    {
+      path: 'media.config.json',
+      language: 'json',
+      content: JSON.stringify(config, null, 2) + '\n',
+      description: 'Saved MediaFlow configuration snapshot for re-importing later.',
+    },
+    {
+      path: '.gitignore',
+      language: 'text',
+      content: generateGitignore(config),
+      description: 'Ignores OS clutter and FFmpeg 2-pass logs.',
+    },
+    {
+      path: `${inputDir}/.gitkeep`,
+      language: 'text',
+      content: '',
+      description: 'Placeholder directory where you commit input media files.',
+    },
+    {
+      path: `${outputDir}/.gitkeep`,
+      language: 'text',
+      content: '',
+      description: 'Placeholder directory for generated outputs.',
+    },
+    {
+      path: 'README.md',
+      language: 'markdown',
+      content: generateReadme({ ...config, workflowFileName: ensuredYaml }),
+      description: 'Ready-to-read repository documentation tailored to your configuration.',
+    }
+  );
+
+  return files;
+}

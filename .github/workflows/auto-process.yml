@@ -1,0 +1,85 @@
+name: Auto-Process Input Folder
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "input/**"
+      - "!input/.gitkeep"
+      - "!input/README.md"
+
+permissions:
+  contents: write
+
+jobs:
+  auto-convert:
+    name: Inspect & Convert New Media
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          lfs: true
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip
+
+      - name: Find newly added or modified media files
+        id: changed
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "output"
+          git diff --name-only --diff-filter=AM HEAD~1 HEAD -- "input/" > /tmp/changed_files.txt || true
+          COUNT=$(wc -l < /tmp/changed_files.txt | tr -d ' ')
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "Detected ${COUNT} changed file(s) in input/"
+          cat /tmp/changed_files.txt
+
+      - name: Inspect and convert changed files
+        if: steps.changed.outputs.count != '0'
+        env:
+          VIDEO_FORMAT: "mp4"
+          VIDEO_CODEC: "libx264"
+          AUDIO_FORMAT: "mp3"
+          AUDIO_CODEC: "aac"
+          ENCODING_PRESET: "medium"
+          QUALITY_CRF: "22"
+          RESOLUTION: "original"
+          FPS: "original"
+          AUDIO_BITRATE: "192k"
+          AUDIO_SAMPLE_RATE: "48000"
+          AUDIO_CHANNELS: "keep"
+          WEB_FASTSTART: "true"
+          GIF_PALETTE: "true"
+          GIF_FPS: "12"
+          GIF_WIDTH: "640"
+          STRIP_METADATA: "false"
+        run: |
+          while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            case "${file,,}" in
+              *.mp4|*.mov|*.mkv|*.webm|*.avi|*.m4v)
+                ./scripts/inspect_media.sh "$file" "output"
+                ./scripts/convert_media.sh convert_video "$file" "output"
+                ;;
+              *.mp3|*.wav|*.flac|*.m4a|*.ogg|*.opus|*.aac)
+                ./scripts/inspect_media.sh "$file" "output"
+                ./scripts/convert_media.sh convert_audio "$file" "output"
+                ;;
+            esac
+          done < /tmp/changed_files.txt
+
+      - name: Upload processed artifact
+        if: steps.changed.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-processed-${{ github.run_number }}
+          path: |
+            output/**
+            !output/.gitkeep
+          retention-days: 14

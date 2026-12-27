@@ -1,0 +1,6 @@
+{
+  "name": "MediaFlow",
+  "description": "Build, test, and export menu-driven GitHub Actions workflows for versatile video and audio conversion, frame extraction, and automated media processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
