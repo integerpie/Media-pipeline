@@ -365,13 +365,35 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
               ;;
           esac
 
+      - name: Compute output archive & artifact name
+        id: naming
+        run: |
+          BASE_NAME=""
+          if [ -f "\${INPUT_PATH}" ]; then
+            BASE_NAME="$(basename "\${INPUT_PATH%.*}")"
+          elif [ -d "\${INPUT_PATH}" ]; then
+            MEDIA_COUNT="$(find "\${INPUT_PATH}" -maxdepth 3 -type f ! -name '.gitkeep' ! -name 'README.md' | wc -l | tr -d ' ')"
+            if [ "\${MEDIA_COUNT}" = "1" ]; then
+              SINGLE="$(find "\${INPUT_PATH}" -maxdepth 3 -type f ! -name '.gitkeep' ! -name 'README.md' | head -n 1)"
+              BASE_NAME="$(basename "\${SINGLE%.*}")"
+            fi
+          fi
+          SAFE_NAME="$(printf '%s' "\${BASE_NAME}" | tr '/\\\\:"<>|*?' '_')"
+          if [ -n "\${SAFE_NAME}" ]; then
+            echo "ARTIFACT_NAME=\${SAFE_NAME}" >> "$GITHUB_ENV"
+            echo "ZIP_BASE=\${SAFE_NAME}" >> "$GITHUB_ENV"
+          else
+            STAMP="$(date -u +%Y%m%d-%H%M%S)"
+            echo "ARTIFACT_NAME=media-\${OPERATION}-\${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "ZIP_BASE=media-\${OPERATION}-\${STAMP}" >> "$GITHUB_ENV"
+          fi
+
       - name: Package zip archive (optional)
         if: \${{ env.ZIP_OUTPUT == 'true' }}
         run: |
-          if [ -d "\${OUTPUT_DIR}" ] && [ -n "$(ls -A "\${OUTPUT_DIR}" 2>/dev/null)" ]; then
-            STAMP="$(date -u +%Y%m%d-%H%M%S)"
-            ARCHIVE="\${OUTPUT_DIR}/media-\${OPERATION}-\${STAMP}.zip"
-            (cd "\${OUTPUT_DIR}" && zip -r -q "$(basename "\${ARCHIVE}")" . -x "*.zip")
+          if [ -d "\${OUTPUT_DIR}" ] && [ -n "$(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
+            ARCHIVE="\${OUTPUT_DIR}/\${ZIP_BASE}.zip"
+            (cd "\${OUTPUT_DIR}" && zip -r -q "$(basename "\${ARCHIVE}")" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
             echo "Created archive: \${ARCHIVE}"
           fi
@@ -399,7 +421,7 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
         if: \${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
         uses: actions/upload-artifact@v4
         with:
-          name: media-\${{ env.OPERATION }}-\${{ github.run_number }}
+          name: \${{ env.ARTIFACT_NAME }}
           path: |
             \${{ env.OUTPUT_DIR }}/**
             !\${{ env.OUTPUT_DIR }}/.gitkeep
@@ -665,17 +687,21 @@ jobs:
           chmod +x scripts/*.sh
           mkdir -p "${outputDir}"
           OP="\${{ inputs.operation }}"
+          SRC="\${{ matrix.file }}"
+          RAW_NAME="$(basename "\${SRC%.*}")"
+          SAFE_NAME="$(printf '%s' "\${RAW_NAME}" | tr '/\\\\:"<>|*?' '_')"
+          echo "ARTIFACT_NAME=\${SAFE_NAME:-batch-\${{ strategy.job-index }}}" >> "$GITHUB_ENV"
           if [ "\${OP}" = "extract_frames" ]; then
-            ./scripts/extract_frames.sh "\${{ matrix.file }}" "${outputDir}/frames"
+            ./scripts/extract_frames.sh "\${SRC}" "${outputDir}/frames"
           elif [ "\${OP}" = "inspect_metadata" ]; then
-            ./scripts/inspect_media.sh "\${{ matrix.file }}" "${outputDir}"
+            ./scripts/inspect_media.sh "\${SRC}" "${outputDir}"
           else
-            ./scripts/convert_media.sh "\${OP}" "\${{ matrix.file }}" "${outputDir}"
+            ./scripts/convert_media.sh "\${OP}" "\${SRC}" "${outputDir}"
           fi
       - name: Upload per-file artifact
         uses: actions/upload-artifact@v4
         with:
-          name: batch-\${{ strategy.job-index }}
+          name: \${{ env.ARTIFACT_NAME }}
           path: |
             ${outputDir}/**
             !${outputDir}/.gitkeep
@@ -1394,7 +1420,7 @@ case "\${OPERATION}" in
     ARGS=()
     [ -n "\${START_TIME}" ] && ARGS+=(-ss "\${START_TIME}")
     [ -n "\${END_TIME}" ] && ARGS+=(-to "\${END_TIME}")
-    ffmpeg -y -hide_banner -loglevel warning "\${ARGS[@]}" -i "\${SRC}" -c copy "\${OUTPUT_DIR}/\${BASE}_clip.\${EXT}"
+    ffmpeg -y -hide_banner -loglevel warning "\${ARGS[@]}" -i "\${SRC}" -c copy "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
     ;;
 
   concat_videos)
@@ -1426,7 +1452,7 @@ case "\${OPERATION}" in
     echo "2-pass compressing \${SRC} -> target \${TARGET_MB}MB (video=\${VIDEO_KBPS}k, audio=\${AUDIO_KBPS}k)"
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -c:v libx264 -b:v "\${VIDEO_KBPS}k" -pass 1 -an -f null /dev/null
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -c:v libx264 -b:v "\${VIDEO_KBPS}k" -pass 2 -pix_fmt yuv420p \\
-      -c:a aac -b:a "\${AUDIO_KBPS}k" -movflags +faststart "\${OUTPUT_DIR}/\${BASE}_\${TARGET_MB}mb.mp4"
+      -c:a aac -b:a "\${AUDIO_KBPS}k" -movflags +faststart "\${OUTPUT_DIR}/\${BASE}.mp4"
     rm -f ffmpeg2pass-*.log ffmpeg2pass-*.log.mbtree
     ;;
 
@@ -1437,7 +1463,7 @@ case "\${OPERATION}" in
     EXT="\${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
       -af "loudnorm=I=\${LUFS}:TP=-1.5:LRA=11" \\
-      -c:v copy "\${OUTPUT_DIR}/\${BASE}_normalized.\${EXT}"
+      -c:v copy "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
     ;;
 
   remove_silence)
@@ -1447,7 +1473,7 @@ case "\${OPERATION}" in
     EXT="\${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
       -af "silenceremove=start_periods=1:start_silence=0.3:start_threshold=\${THRESH}:stop_periods=-1:stop_silence=0.5:stop_threshold=\${THRESH}" \\
-      "\${OUTPUT_DIR}/\${BASE}_trimmed_silence.\${EXT}"
+      "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
     ;;
 
   add_watermark)
@@ -1457,12 +1483,12 @@ case "\${OPERATION}" in
     if [ -f "\${PARAM}" ]; then
       ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -i "\${PARAM}" \\
         -filter_complex "[1:v]format=rgba,colorchannelmixer=aa=0.75[wm];[0:v][wm]overlay=W-w-20:H-h-20" \\
-        -c:a copy "\${OUTPUT_DIR}/\${BASE}_watermarked.mp4"
+        -c:a copy "\${OUTPUT_DIR}/\${BASE}.mp4"
     else
       ESCAPED="\${PARAM//:/\\:}"
       ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
         -vf "drawtext=text='\${ESCAPED}':x=w-tw-24:y=h-th-24:fontsize=28:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8" \\
-        -c:a copy "\${OUTPUT_DIR}/\${BASE}_watermarked.mp4"
+        -c:a copy "\${OUTPUT_DIR}/\${BASE}.mp4"
     fi
     ;;
 
@@ -1478,7 +1504,7 @@ case "\${OPERATION}" in
       exit 1
     fi
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
-      -vf "subtitles='\${SUB}'" -c:a copy "\${OUTPUT_DIR}/\${BASE}_subtitled.mp4"
+      -vf "subtitles='\${SUB}'" -c:a copy "\${OUTPUT_DIR}/\${BASE}.mp4"
     ;;
 
   change_speed)
@@ -1490,7 +1516,7 @@ case "\${OPERATION}" in
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
       -filter_complex "[0:v]setpts=\${PTS}*PTS[v];[0:a]\${ATEMPO}[a]" \\
       -map "[v]" -map "[a]" -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p \\
-      "\${OUTPUT_DIR}/\${BASE}_\${SPEED}x.mp4"
+      "\${OUTPUT_DIR}/\${BASE}.mp4"
     ;;
 
   rotate_flip_crop)
@@ -1510,7 +1536,7 @@ case "\${OPERATION}" in
     esac
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -vf "\${VF}" \\
       -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p -c:a copy \\
-      "\${OUTPUT_DIR}/\${BASE}_\${MODE}.mp4"
+      "\${OUTPUT_DIR}/\${BASE}.mp4"
     ;;
 
   mute_or_replace_audio)
@@ -1519,10 +1545,10 @@ case "\${OPERATION}" in
     if [ -n "\${EXTRA_PARAM}" ] && [ -f "\${EXTRA_PARAM}" ]; then
       ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" -i "\${EXTRA_PARAM}" \\
         -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest \\
-        "\${OUTPUT_DIR}/\${BASE}_replaced_audio.mp4"
+        "\${OUTPUT_DIR}/\${BASE}.mp4"
     else
       ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
-        -c:v copy -an "\${OUTPUT_DIR}/\${BASE}_muted.mp4"
+        -c:v copy -an "\${OUTPUT_DIR}/\${BASE}.mp4"
     fi
     ;;
 
@@ -1531,7 +1557,7 @@ case "\${OPERATION}" in
     BASE="$(basename "\${SRC%.*}")"
     EXT="\${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
-      -map_metadata -1 -c copy "\${OUTPUT_DIR}/\${BASE}_clean.\${EXT}"
+      -map_metadata -1 -c copy "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
     ;;
 
   generate_waveform)

@@ -130,17 +130,21 @@ jobs:
           chmod +x scripts/*.sh
           mkdir -p "output"
           OP="${{ inputs.operation }}"
+          SRC="${{ matrix.file }}"
+          RAW_NAME="$(basename "${SRC%.*}")"
+          SAFE_NAME="$(printf '%s' "${RAW_NAME}" | tr '/\\:"<>|*?' '_')"
+          echo "ARTIFACT_NAME=${SAFE_NAME:-batch-${{ strategy.job-index }}}" >> "$GITHUB_ENV"
           if [ "${OP}" = "extract_frames" ]; then
-            ./scripts/extract_frames.sh "${{ matrix.file }}" "output/frames"
+            ./scripts/extract_frames.sh "${SRC}" "output/frames"
           elif [ "${OP}" = "inspect_metadata" ]; then
-            ./scripts/inspect_media.sh "${{ matrix.file }}" "output"
+            ./scripts/inspect_media.sh "${SRC}" "output"
           else
-            ./scripts/convert_media.sh "${OP}" "${{ matrix.file }}" "output"
+            ./scripts/convert_media.sh "${OP}" "${SRC}" "output"
           fi
       - name: Upload per-file artifact
         uses: actions/upload-artifact@v4
         with:
-          name: batch-${{ strategy.job-index }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
             output/**
             !output/.gitkeep

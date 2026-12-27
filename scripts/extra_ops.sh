@@ -52,7 +52,7 @@ case "${OPERATION}" in
     ARGS=()
     [ -n "${START_TIME}" ] && ARGS+=(-ss "${START_TIME}")
     [ -n "${END_TIME}" ] && ARGS+=(-to "${END_TIME}")
-    ffmpeg -y -hide_banner -loglevel warning "${ARGS[@]}" -i "${SRC}" -c copy "${OUTPUT_DIR}/${BASE}_clip.${EXT}"
+    ffmpeg -y -hide_banner -loglevel warning "${ARGS[@]}" -i "${SRC}" -c copy "${OUTPUT_DIR}/${BASE}.${EXT}"
     ;;
 
   concat_videos)
@@ -84,7 +84,7 @@ case "${OPERATION}" in
     echo "2-pass compressing ${SRC} -> target ${TARGET_MB}MB (video=${VIDEO_KBPS}k, audio=${AUDIO_KBPS}k)"
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" -c:v libx264 -b:v "${VIDEO_KBPS}k" -pass 1 -an -f null /dev/null
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" -c:v libx264 -b:v "${VIDEO_KBPS}k" -pass 2 -pix_fmt yuv420p \
-      -c:a aac -b:a "${AUDIO_KBPS}k" -movflags +faststart "${OUTPUT_DIR}/${BASE}_${TARGET_MB}mb.mp4"
+      -c:a aac -b:a "${AUDIO_KBPS}k" -movflags +faststart "${OUTPUT_DIR}/${BASE}.mp4"
     rm -f ffmpeg2pass-*.log ffmpeg2pass-*.log.mbtree
     ;;
 
@@ -95,7 +95,7 @@ case "${OPERATION}" in
     EXT="${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
       -af "loudnorm=I=${LUFS}:TP=-1.5:LRA=11" \
-      -c:v copy "${OUTPUT_DIR}/${BASE}_normalized.${EXT}"
+      -c:v copy "${OUTPUT_DIR}/${BASE}.${EXT}"
     ;;
 
   remove_silence)
@@ -105,7 +105,7 @@ case "${OPERATION}" in
     EXT="${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
       -af "silenceremove=start_periods=1:start_silence=0.3:start_threshold=${THRESH}:stop_periods=-1:stop_silence=0.5:stop_threshold=${THRESH}" \
-      "${OUTPUT_DIR}/${BASE}_trimmed_silence.${EXT}"
+      "${OUTPUT_DIR}/${BASE}.${EXT}"
     ;;
 
   add_watermark)
@@ -115,12 +115,12 @@ case "${OPERATION}" in
     if [ -f "${PARAM}" ]; then
       ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" -i "${PARAM}" \
         -filter_complex "[1:v]format=rgba,colorchannelmixer=aa=0.75[wm];[0:v][wm]overlay=W-w-20:H-h-20" \
-        -c:a copy "${OUTPUT_DIR}/${BASE}_watermarked.mp4"
+        -c:a copy "${OUTPUT_DIR}/${BASE}.mp4"
     else
       ESCAPED="${PARAM//:/\:}"
       ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
         -vf "drawtext=text='${ESCAPED}':x=w-tw-24:y=h-th-24:fontsize=28:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8" \
-        -c:a copy "${OUTPUT_DIR}/${BASE}_watermarked.mp4"
+        -c:a copy "${OUTPUT_DIR}/${BASE}.mp4"
     fi
     ;;
 
@@ -136,7 +136,7 @@ case "${OPERATION}" in
       exit 1
     fi
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
-      -vf "subtitles='${SUB}'" -c:a copy "${OUTPUT_DIR}/${BASE}_subtitled.mp4"
+      -vf "subtitles='${SUB}'" -c:a copy "${OUTPUT_DIR}/${BASE}.mp4"
     ;;
 
   change_speed)
@@ -148,7 +148,7 @@ case "${OPERATION}" in
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
       -filter_complex "[0:v]setpts=${PTS}*PTS[v];[0:a]${ATEMPO}[a]" \
       -map "[v]" -map "[a]" -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p \
-      "${OUTPUT_DIR}/${BASE}_${SPEED}x.mp4"
+      "${OUTPUT_DIR}/${BASE}.mp4"
     ;;
 
   rotate_flip_crop)
@@ -168,7 +168,7 @@ case "${OPERATION}" in
     esac
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" -vf "${VF}" \
       -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p -c:a copy \
-      "${OUTPUT_DIR}/${BASE}_${MODE}.mp4"
+      "${OUTPUT_DIR}/${BASE}.mp4"
     ;;
 
   mute_or_replace_audio)
@@ -177,10 +177,10 @@ case "${OPERATION}" in
     if [ -n "${EXTRA_PARAM}" ] && [ -f "${EXTRA_PARAM}" ]; then
       ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" -i "${EXTRA_PARAM}" \
         -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest \
-        "${OUTPUT_DIR}/${BASE}_replaced_audio.mp4"
+        "${OUTPUT_DIR}/${BASE}.mp4"
     else
       ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
-        -c:v copy -an "${OUTPUT_DIR}/${BASE}_muted.mp4"
+        -c:v copy -an "${OUTPUT_DIR}/${BASE}.mp4"
     fi
     ;;
 
@@ -189,7 +189,7 @@ case "${OPERATION}" in
     BASE="$(basename "${SRC%.*}")"
     EXT="${SRC##*.}"
     ffmpeg -y -hide_banner -loglevel warning -i "${SRC}" \
-      -map_metadata -1 -c copy "${OUTPUT_DIR}/${BASE}_clean.${EXT}"
+      -map_metadata -1 -c copy "${OUTPUT_DIR}/${BASE}.${EXT}"
     ;;
 
   generate_waveform)

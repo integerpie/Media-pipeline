@@ -267,13 +267,35 @@ jobs:
               ;;
           esac
 
+      - name: Compute output archive & artifact name
+        id: naming
+        run: |
+          BASE_NAME=""
+          if [ -f "${INPUT_PATH}" ]; then
+            BASE_NAME="$(basename "${INPUT_PATH%.*}")"
+          elif [ -d "${INPUT_PATH}" ]; then
+            MEDIA_COUNT="$(find "${INPUT_PATH}" -maxdepth 3 -type f ! -name '.gitkeep' ! -name 'README.md' | wc -l | tr -d ' ')"
+            if [ "${MEDIA_COUNT}" = "1" ]; then
+              SINGLE="$(find "${INPUT_PATH}" -maxdepth 3 -type f ! -name '.gitkeep' ! -name 'README.md' | head -n 1)"
+              BASE_NAME="$(basename "${SINGLE%.*}")"
+            fi
+          fi
+          SAFE_NAME="$(printf '%s' "${BASE_NAME}" | tr '/\\:"<>|*?' '_')"
+          if [ -n "${SAFE_NAME}" ]; then
+            echo "ARTIFACT_NAME=${SAFE_NAME}" >> "$GITHUB_ENV"
+            echo "ZIP_BASE=${SAFE_NAME}" >> "$GITHUB_ENV"
+          else
+            STAMP="$(date -u +%Y%m%d-%H%M%S)"
+            echo "ARTIFACT_NAME=media-${OPERATION}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "ZIP_BASE=media-${OPERATION}-${STAMP}" >> "$GITHUB_ENV"
+          fi
+
       - name: Package zip archive (optional)
         if: ${{ env.ZIP_OUTPUT == 'true' }}
         run: |
-          if [ -d "${OUTPUT_DIR}" ] && [ -n "$(ls -A "${OUTPUT_DIR}" 2>/dev/null)" ]; then
-            STAMP="$(date -u +%Y%m%d-%H%M%S)"
-            ARCHIVE="${OUTPUT_DIR}/media-${OPERATION}-${STAMP}.zip"
-            (cd "${OUTPUT_DIR}" && zip -r -q "$(basename "${ARCHIVE}")" . -x "*.zip")
+          if [ -d "${OUTPUT_DIR}" ] && [ -n "$(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
+            ARCHIVE="${OUTPUT_DIR}/${ZIP_BASE}.zip"
+            (cd "${OUTPUT_DIR}" && zip -r -q "$(basename "${ARCHIVE}")" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
             echo "Created archive: ${ARCHIVE}"
           fi
@@ -301,7 +323,7 @@ jobs:
         if: ${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
         uses: actions/upload-artifact@v4
         with:
-          name: media-${{ env.OPERATION }}-${{ github.run_number }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
             ${{ env.OUTPUT_DIR }}/**
             !${{ env.OUTPUT_DIR }}/.gitkeep
