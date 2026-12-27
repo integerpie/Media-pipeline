@@ -14,6 +14,7 @@ export const DEFAULT_WORKFLOW_CONFIG: WorkflowConfig = {
     onPushToInput: true,
     onRelease: false,
     parallelMatrixWorkflow: true,
+    cleanupReleasesWorkflow: true,
   },
   delivery: 'artifact_and_commit',
   artifactRetentionDays: 14,
@@ -106,6 +107,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         onPushToInput: true,
         onRelease: false,
         parallelMatrixWorkflow: true,
+        cleanupReleasesWorkflow: true,
       },
       frames: {
         ...DEFAULT_WORKFLOW_CONFIG.frames,
@@ -213,6 +215,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         onPushToInput: true,
         onRelease: true,
         parallelMatrixWorkflow: true,
+        cleanupReleasesWorkflow: true,
       },
       conversion: {
         ...DEFAULT_WORKFLOW_CONFIG.conversion,
@@ -261,6 +264,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         onPushToInput: true,
         onRelease: false,
         parallelMatrixWorkflow: false,
+        cleanupReleasesWorkflow: true,
       },
       conversion: {
         ...DEFAULT_WORKFLOW_CONFIG.conversion,

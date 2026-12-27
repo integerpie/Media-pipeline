@@ -10,7 +10,8 @@
     "manualMenu": true,
     "onPushToInput": true,
     "onRelease": false,
-    "parallelMatrixWorkflow": true
+    "parallelMatrixWorkflow": true,
+    "cleanupReleasesWorkflow": true
   },
   "delivery": "artifact_and_commit",
   "artifactRetentionDays": 14,

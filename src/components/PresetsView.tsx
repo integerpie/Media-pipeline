@@ -124,7 +124,8 @@ git push -u origin ${config.defaultBranch}`;
             const workflowsCount =
               1 +
               (preset.config.triggers.onPushToInput ? 1 : 0) +
-              (preset.config.triggers.parallelMatrixWorkflow ? 1 : 0);
+              (preset.config.triggers.parallelMatrixWorkflow ? 1 : 0) +
+              (preset.config.triggers.cleanupReleasesWorkflow ? 1 : 0);
             const justApplied = activeAppliedId === preset.id;
 
             return (

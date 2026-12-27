@@ -78,6 +78,7 @@ export interface WorkflowConfig {
     onPushToInput: boolean;
     onRelease: boolean;
     parallelMatrixWorkflow: boolean;
+    cleanupReleasesWorkflow: boolean;
   };
   delivery: OutputDelivery;
   artifactRetentionDays: number;

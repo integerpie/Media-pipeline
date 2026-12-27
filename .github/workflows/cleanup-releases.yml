@@ -1,0 +1,126 @@
+name: Cleanup Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to delete from matching release(s)"
+        required: true
+        type: choice
+        default: delete_assets_only
+        options:
+          - delete_assets_only
+          - delete_assets_and_release
+      target_tag:
+        description: "Optional exact tag or prefix (leave blank for ALL releases)"
+        required: false
+        type: string
+        default: ""
+      delete_git_tags:
+        description: "Also delete git tags when deleting releases"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Preview only (turn off to permanently delete)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup-releases:
+    name: Delete Release Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+      DELETE_TAGS: ${{ inputs.delete_git_tags }}
+      DRY_RUN: ${{ inputs.dry_run }}
+
+    steps:
+      - name: Delete assets from matching release(s)
+        run: |
+          set -euo pipefail
+
+          echo "Fetching releases for ${GITHUB_REPOSITORY}..."
+          RELEASES_JSON="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq -s 'add // []')"
+
+          if [ -n "${TARGET_TAG}" ]; then
+            MATCHED="$(echo "${RELEASES_JSON}" | jq -c --arg t "${TARGET_TAG}" '[.[] | select(.tag_name == $t or (.tag_name | startswith($t)))]')"
+          else
+            MATCHED="${RELEASES_JSON}"
+          fi
+
+          REL_COUNT="$(echo "${MATCHED}" | jq 'length')"
+          echo "Matched ${REL_COUNT} release(s)."
+
+          {
+            echo "## Cleanup Releases Summary"
+            echo ""
+            echo "- **Mode:** \`${MODE}\`"
+            echo "- **Target tag/prefix:** \`${TARGET_TAG:-ALL}\`"
+            echo "- **Dry run:** \`${DRY_RUN}\`"
+            echo "- **Matched releases:** ${REL_COUNT}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${REL_COUNT}" -eq 0 ]; then
+            echo "No matching releases found."
+            echo "No matching releases found." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "| Release Tag | Action | Item |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          DELETED_ASSETS=0
+          DELETED_RELEASES=0
+
+          echo "${MATCHED}" | jq -c '.[]' | while IFS= read -r rel; do
+            TAG="$(echo "${rel}" | jq -r '.tag_name')"
+            ASSET_COUNT="$(echo "${rel}" | jq '.assets | length')"
+            echo "Processing release '${TAG}' (${ASSET_COUNT} asset(s))..."
+
+            if [ "${ASSET_COUNT}" -gt 0 ]; then
+              echo "${rel}" | jq -c '.assets[]' | while IFS= read -r asset; do
+                ASSET_ID="$(echo "${asset}" | jq -r '.id')"
+                ASSET_NAME="$(echo "${asset}" | jq -r '.name')"
+                if [ "${DRY_RUN}" = "true" ]; then
+                  echo "  [DRY RUN] Would delete asset: ${ASSET_NAME} (id=${ASSET_ID})"
+                  echo "| \`${TAG}\` | would delete asset | \`${ASSET_NAME}\` |" >> "$GITHUB_STEP_SUMMARY"
+                else
+                  echo "  Deleting asset: ${ASSET_NAME} (id=${ASSET_ID})"
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+                  echo "| \`${TAG}\` | deleted asset | \`${ASSET_NAME}\` |" >> "$GITHUB_STEP_SUMMARY"
+                fi
+                DELETED_ASSETS=$((DELETED_ASSETS + 1))
+              done
+            else
+              echo "  No assets in '${TAG}'."
+            fi
+
+            if [ "${MODE}" = "delete_assets_and_release" ]; then
+              if [ "${DRY_RUN}" = "true" ]; then
+                echo "  [DRY RUN] Would delete release: ${TAG} (cleanup-tag=${DELETE_TAGS})"
+                echo "| \`${TAG}\` | would delete release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                if [ "${DELETE_TAGS}" = "true" ]; then
+                  gh release delete "${TAG}" --yes --cleanup-tag
+                else
+                  gh release delete "${TAG}" --yes
+                fi
+                echo "| \`${TAG}\` | deleted release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              DELETED_RELEASES=$((DELETED_RELEASES + 1))
+            fi
+          done
+
+          echo "Done."

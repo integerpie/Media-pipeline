@@ -309,6 +309,20 @@ export function OperationsView({
                 }
               />
               <ToggleRow
+                label="Cleanup Releases Workflow"
+                description="Adds cleanup-releases.yml to delete all files from GitHub Releases (with dry-run preview and optional release/tag removal)."
+                checked={config.triggers.cleanupReleasesWorkflow}
+                onToggle={() =>
+                  onChange({
+                    ...config,
+                    triggers: {
+                      ...config.triggers,
+                      cleanupReleasesWorkflow: !config.triggers.cleanupReleasesWorkflow,
+                    },
+                  })
+                }
+              />
+              <ToggleRow
                 label="Trigger on Published Release"
                 description="Runs the main workflow whenever a new GitHub Release is published."
                 checked={config.triggers.onRelease}
@@ -1199,6 +1213,11 @@ export function OperationsView({
             {config.triggers.parallelMatrixWorkflow && (
               <>
                 , <span className="font-mono text-slate-700">batch-matrix.yml</span>
+              </>
+            )}
+            {config.triggers.cleanupReleasesWorkflow && (
+              <>
+                , <span className="font-mono text-slate-700">cleanup-releases.yml</span>
               </>
             )}
             , plus shell scripts and README.
