@@ -1335,13 +1335,31 @@ fi
 
 if [ -n "\${YTDLP_COOKIES:-}" ]; then
   COOKIES_FILE="$(mktemp)"
-  printf '%s\\n' "\${YTDLP_COOKIES}" > "\${COOKIES_FILE}"
+  printf '%s\\n' "\${YTDLP_COOKIES}" | tr -d '\\r' > "\${COOKIES_FILE}"
   YTDLP_ARGS+=(--cookies "\${COOKIES_FILE}")
   echo "Using YTDLP_COOKIES secret for authentication."
 fi
 
 echo "Downloading and converting to MP3 (\${AUDIO_BITRATE})..."
-yt-dlp "\${YTDLP_ARGS[@]}" "\${URL}"
+if yt-dlp "\${YTDLP_ARGS[@]}" "\${URL}"; then
+  :
+elif [ -z "\${COOKIES_FILE}" ]; then
+  SUCCEEDED="false"
+  for CLIENT in "android" "ios" "mweb" "tv_embedded" "web_safari"; do
+    echo "Default client failed. Retrying with YouTube player client: \${CLIENT}..."
+    rm -rf "\${WORK_DIR}"/*
+    if yt-dlp "\${YTDLP_ARGS[@]}" --extractor-args "youtube:player_client=\${CLIENT}" "\${URL}"; then
+      SUCCEEDED="true"
+      break
+    fi
+  done
+  if [ "\${SUCCEEDED}" != "true" ]; then
+    echo "All unauthenticated YouTube clients were blocked by YouTube's bot check on this GitHub runner IP." >&2
+    exit 1
+  fi
+else
+  exit 1
+fi
 
 SRC_MP3="$(find "\${WORK_DIR}" -maxdepth 1 -type f -iname "*.mp3" | head -n 1 || true)"
 if [ -z "\${SRC_MP3}" ] || [ ! -f "\${SRC_MP3}" ]; then
