@@ -40,6 +40,10 @@ if yt-dlp --help 2>&1 | grep -q -- '--js-runtimes'; then
   fi
 fi
 
+if yt-dlp --help 2>&1 | grep -q -- '--remote-components'; then
+  YTDLP_ARGS+=(--remote-components ejs:github)
+fi
+
 if [ -n "${YTDLP_COOKIES:-}" ]; then
   COOKIES_FILE="$(mktemp)"
   printf '%s\n' "${YTDLP_COOKIES}" | tr -d '\r' > "${COOKIES_FILE}"
@@ -65,7 +69,19 @@ elif [ -z "${COOKIES_FILE}" ]; then
     exit 1
   fi
 else
-  exit 1
+  SUCCEEDED="false"
+  for CLIENT in "web_safari" "web" "mweb"; do
+    echo "Default client failed with cookies. Retrying with YouTube player client: ${CLIENT}..."
+    rm -rf "${WORK_DIR}"/*
+    if yt-dlp "${YTDLP_ARGS[@]}" --extractor-args "youtube:player_client=${CLIENT}" "${URL}"; then
+      SUCCEEDED="true"
+      break
+    fi
+  done
+  if [ "${SUCCEEDED}" != "true" ]; then
+    echo "Failed to download an audio format even with cookies and EJS enabled." >&2
+    exit 1
+  fi
 fi
 
 SRC_MP3="$(find "${WORK_DIR}" -maxdepth 1 -type f -iname "*.mp3" | head -n 1 || true)"
