@@ -391,9 +391,14 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
       - name: Package zip archive (optional)
         if: \${{ env.ZIP_OUTPUT == 'true' }}
         run: |
-          if [ -d "\${OUTPUT_DIR}" ] && [ -n "$(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
-            ARCHIVE="\${OUTPUT_DIR}/\${ZIP_BASE}.zip"
-            (cd "\${OUTPUT_DIR}" && zip -r -q "$(basename "\${ARCHIVE}")" . -x "*.zip" ".gitkeep")
+          ARCHIVE="\${OUTPUT_DIR}/\${ZIP_BASE}.zip"
+          ABS_ARCHIVE="$(realpath -m "\${ARCHIVE}")"
+          if [ "\${OPERATION}" = "extract_frames" ] && [ -d "\${OUTPUT_DIR}/frames" ] && [ -n "$(find "\${OUTPUT_DIR}/frames" -type f)" ]; then
+            (cd "\${OUTPUT_DIR}/frames" && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip")
+            echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
+            echo "Created frames archive: \${ARCHIVE}"
+          elif [ -d "\${OUTPUT_DIR}" ] && [ -n "$(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
+            (cd "\${OUTPUT_DIR}" && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
             echo "Created archive: \${ARCHIVE}"
           fi
@@ -406,6 +411,9 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
             echo "- **Operation:** \\\`\${OPERATION}\\\`"
             echo "- **Input:** \\\`\${INPUT_PATH}\\\`"
             echo "- **Delivery:** \\\`\${DELIVERY}\\\`"
+            if [ -n "\${ARCHIVE_PATH:-}" ]; then
+              echo "- **Published archive:** \\\`\${ARCHIVE_PATH}\\\`"
+            fi
             echo ""
             echo "### Output files"
             echo ""
@@ -422,9 +430,7 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
         uses: actions/upload-artifact@v4
         with:
           name: \${{ env.ARTIFACT_NAME }}
-          path: |
-            \${{ env.OUTPUT_DIR }}/**
-            !\${{ env.OUTPUT_DIR }}/.gitkeep
+          path: \${{ env.ARCHIVE_PATH != '' && env.ARCHIVE_PATH || format('{0}/**', env.OUTPUT_DIR) }}
           retention-days: ${config.artifactRetentionDays}
           if-no-files-found: warn
 
@@ -433,7 +439,11 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "\${OUTPUT_DIR}"
+          if [ -n "\${ARCHIVE_PATH:-}" ] && [ -f "\${ARCHIVE_PATH}" ]; then
+            git add -- "\${ARCHIVE_PATH}"
+          else
+            git add "\${OUTPUT_DIR}"
+          fi
           if git diff --cached --quiet; then
             echo "No new output files to commit."
           else
@@ -447,7 +457,11 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
           GH_TOKEN: \${{ github.token }}
         run: |
           TAG="media-\${OPERATION}-run-\${GITHUB_RUN_NUMBER}"
-          mapfile -t ASSETS < <(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          if [ -n "\${ARCHIVE_PATH:-}" ] && [ -f "\${ARCHIVE_PATH}" ]; then
+            ASSETS=("\${ARCHIVE_PATH}")
+          else
+            mapfile -t ASSETS < <(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          fi
           if [ "\${#ASSETS[@]}" -eq 0 ]; then
             echo "No output assets to release."
             exit 0
@@ -613,6 +627,18 @@ ${config.conversion.enabledAudioFormats.map((f) => `          - ${f}`).join('\n'
         description: "Frame parameter (interval seconds, count, threshold, or COLSxROWS)"
         type: string
         default: "${defaultFrameValue(config)}"
+      output_delivery:
+        description: "Where to publish the combined zip archive"
+        type: choice
+        default: release
+        options:
+          - release
+          - artifact
+          - commit
+          - artifact_and_commit
+
+permissions:
+  contents: write
 
 jobs:
   discover:
@@ -688,9 +714,6 @@ jobs:
           mkdir -p "${outputDir}"
           OP="\${{ inputs.operation }}"
           SRC="\${{ matrix.file }}"
-          RAW_NAME="$(basename "\${SRC%.*}")"
-          SAFE_NAME="$(printf '%s' "\${RAW_NAME}" | tr '/\\\\:"<>|*?' '_')"
-          echo "ARTIFACT_NAME=\${SAFE_NAME:-batch-\${{ strategy.job-index }}}" >> "$GITHUB_ENV"
           if [ "\${OP}" = "extract_frames" ]; then
             ./scripts/extract_frames.sh "\${SRC}" "${outputDir}/frames"
           elif [ "\${OP}" = "inspect_metadata" ]; then
@@ -698,14 +721,113 @@ jobs:
           else
             ./scripts/convert_media.sh "\${OP}" "\${SRC}" "${outputDir}"
           fi
-      - name: Upload per-file artifact
+      - name: Stage worker output
         uses: actions/upload-artifact@v4
         with:
-          name: \${{ env.ARTIFACT_NAME }}
+          name: staging-\${{ strategy.job-index }}
           path: |
             ${outputDir}/**
             !${outputDir}/.gitkeep
+          retention-days: 1
+
+  publish:
+    name: Bundle zip & publish output
+    needs: [discover, process]
+    if: always() && needs.discover.outputs.has_files == 'true' && (needs.process.result == 'success' || needs.process.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OP: \${{ inputs.operation }}
+      DELIVERY: \${{ inputs.output_delivery }}
+      OUTPUT_DIR: "${outputDir}"
+      GH_TOKEN: \${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        if: \${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+
+      - name: Download all staged worker outputs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: staging-*
+          merge-multiple: true
+          path: _staging
+
+      - name: Create combined zip archive
+        run: |
+          set -euo pipefail
+          mkdir -p "\${OUTPUT_DIR}"
+          ZIP_NAME="\${OP}-batch-run-\${GITHUB_RUN_NUMBER}.zip"
+          ARCHIVE="\${OUTPUT_DIR}/\${ZIP_NAME}"
+          ABS_ARCHIVE="$(realpath -m "\${ARCHIVE}")"
+
+          if [ ! -d "_staging" ] || [ -z "$(find _staging -type f)" ]; then
+            echo "No output files were produced by the batch workers." >&2
+            exit 1
+          fi
+
+          if [ "\${OP}" = "extract_frames" ] && [ -d "_staging/frames" ]; then
+            (cd _staging/frames && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip")
+          else
+            (cd _staging && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+          fi
+
+          echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
+          echo "Created combined archive: \${ARCHIVE}"
+
+          {
+            echo "## Parallel Batch Summary"
+            echo ""
+            echo "- **Operation:** \\\`\${OP}\\\`"
+            echo "- **Delivery:** \\\`\${DELIVERY}\\\`"
+            echo "- **Published archive:** \\\`\${ARCHIVE}\\\` ($(du -h "\${ARCHIVE}" | awk '{print $1}'))"
+            echo ""
+            echo "### Included contents"
+            echo ""
+            echo "| Path | Size |"
+            echo "| --- | ---: |"
+            if [ "\${OP}" = "extract_frames" ] && [ -d "_staging/frames" ]; then
+              find _staging/frames -mindepth 1 -maxdepth 1 -type d | sort | while read -r d; do
+                fcount="$(find "$d" -type f | wc -l | tr -d ' ')"
+                dsize="$(du -sh "$d" | awk '{print $1}')"
+                echo "| \\\`$(basename "$d")/\\\` (\${fcount} files) | \${dsize} |"
+              done
+            else
+              find _staging -type f | sort | while read -r f; do
+                rel="\${f#_staging/}"
+                fsize="$(du -h "$f" | awk '{print $1}')"
+                echo "| \\\`\${rel}\\\` | \${fsize} |"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined zip artifact
+        if: \${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: \${{ env.OP }}-batch-run-\${{ github.run_number }}
+          path: \${{ env.ARCHIVE_PATH }}
           retention-days: ${config.artifactRetentionDays}
+
+      - name: Commit zip back to repository
+        if: \${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "\${ARCHIVE_PATH}"
+          if git diff --cached --quiet; then
+            echo "No new archive to commit."
+          else
+            git commit -m "chore(media): batch \${OP} archive [skip ci]"
+            git push
+          fi
+
+      - name: Publish zip to GitHub Release
+        if: \${{ env.DELIVERY == 'release' }}
+        run: |
+          TAG="media-batch-\${OP}-run-\${GITHUB_RUN_NUMBER}"
+          gh release create "\${TAG}" "\${ARCHIVE_PATH}" \\
+            --title "Batch Output: \${OP} (#\${GITHUB_RUN_NUMBER})" \\
+            --notes "Combined zip archive generated by Parallel Batch Matrix."
 `;
 }
 
@@ -734,10 +856,10 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: "Preview only (turn off to permanently delete)"
+        description: "Preview only without deleting (check to dry-run)"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -771,6 +893,9 @@ jobs:
 
           REL_COUNT="$(echo "\${MATCHED}" | jq 'length')"
           echo "Matched \${REL_COUNT} release(s)."
+          if [ "\${DRY_RUN}" = "true" ]; then
+            echo "NOTE: dry_run is TRUE — previewing only, nothing will be deleted."
+          fi
 
           {
             echo "## Cleanup Releases Summary"
@@ -780,6 +905,10 @@ jobs:
             echo "- **Dry run:** \\\`\${DRY_RUN}\\\`"
             echo "- **Matched releases:** \${REL_COUNT}"
             echo ""
+            if [ "\${DRY_RUN}" = "true" ]; then
+              echo "> **Dry run was enabled — nothing was deleted.** Uncheck \\\`dry_run\\\` to permanently delete."
+              echo ""
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "\${REL_COUNT}" -eq 0 ]; then
@@ -793,16 +922,13 @@ jobs:
             echo "| --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          DELETED_ASSETS=0
-          DELETED_RELEASES=0
-
-          echo "\${MATCHED}" | jq -c '.[]' | while IFS= read -r rel; do
+          while IFS= read -r rel; do
             TAG="$(echo "\${rel}" | jq -r '.tag_name')"
             ASSET_COUNT="$(echo "\${rel}" | jq '.assets | length')"
             echo "Processing release '\${TAG}' (\${ASSET_COUNT} asset(s))..."
 
             if [ "\${ASSET_COUNT}" -gt 0 ]; then
-              echo "\${rel}" | jq -c '.assets[]' | while IFS= read -r asset; do
+              while IFS= read -r asset; do
                 ASSET_ID="$(echo "\${asset}" | jq -r '.id')"
                 ASSET_NAME="$(echo "\${asset}" | jq -r '.name')"
                 if [ "\${DRY_RUN}" = "true" ]; then
@@ -810,11 +936,10 @@ jobs:
                   echo "| \\\`\${TAG}\\\` | would delete asset | \\\`\${ASSET_NAME}\\\` |" >> "$GITHUB_STEP_SUMMARY"
                 else
                   echo "  Deleting asset: \${ASSET_NAME} (id=\${ASSET_ID})"
-                  gh api -X DELETE "repos/\${GITHUB_REPOSITORY}/releases/assets/\${ASSET_ID}"
+                  gh api -X DELETE "repos/\${GITHUB_REPOSITORY}/releases/assets/\${ASSET_ID}" </dev/null
                   echo "| \\\`\${TAG}\\\` | deleted asset | \\\`\${ASSET_NAME}\\\` |" >> "$GITHUB_STEP_SUMMARY"
                 fi
-                DELETED_ASSETS=$((DELETED_ASSETS + 1))
-              done
+              done < <(echo "\${rel}" | jq -c '.assets[]')
             else
               echo "  No assets in '\${TAG}'."
             fi
@@ -825,15 +950,14 @@ jobs:
                 echo "| \\\`\${TAG}\\\` | would delete release | tag cleanup: \${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               else
                 if [ "\${DELETE_TAGS}" = "true" ]; then
-                  gh release delete "\${TAG}" --yes --cleanup-tag
+                  gh release delete "\${TAG}" --yes --cleanup-tag </dev/null
                 else
-                  gh release delete "\${TAG}" --yes
+                  gh release delete "\${TAG}" --yes </dev/null
                 fi
                 echo "| \\\`\${TAG}\\\` | deleted release | tag cleanup: \${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               fi
-              DELETED_RELEASES=$((DELETED_RELEASES + 1))
             fi
-          done
+          done < <(echo "\${MATCHED}" | jq -c '.[]')
 
           echo "Done."
 `;

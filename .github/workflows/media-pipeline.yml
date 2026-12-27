@@ -293,9 +293,14 @@ jobs:
       - name: Package zip archive (optional)
         if: ${{ env.ZIP_OUTPUT == 'true' }}
         run: |
-          if [ -d "${OUTPUT_DIR}" ] && [ -n "$(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
-            ARCHIVE="${OUTPUT_DIR}/${ZIP_BASE}.zip"
-            (cd "${OUTPUT_DIR}" && zip -r -q "$(basename "${ARCHIVE}")" . -x "*.zip" ".gitkeep")
+          ARCHIVE="${OUTPUT_DIR}/${ZIP_BASE}.zip"
+          ABS_ARCHIVE="$(realpath -m "${ARCHIVE}")"
+          if [ "${OPERATION}" = "extract_frames" ] && [ -d "${OUTPUT_DIR}/frames" ] && [ -n "$(find "${OUTPUT_DIR}/frames" -type f)" ]; then
+            (cd "${OUTPUT_DIR}/frames" && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip")
+            echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
+            echo "Created frames archive: ${ARCHIVE}"
+          elif [ -d "${OUTPUT_DIR}" ] && [ -n "$(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
+            (cd "${OUTPUT_DIR}" && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
             echo "Created archive: ${ARCHIVE}"
           fi
@@ -308,6 +313,9 @@ jobs:
             echo "- **Operation:** \`${OPERATION}\`"
             echo "- **Input:** \`${INPUT_PATH}\`"
             echo "- **Delivery:** \`${DELIVERY}\`"
+            if [ -n "${ARCHIVE_PATH:-}" ]; then
+              echo "- **Published archive:** \`${ARCHIVE_PATH}\`"
+            fi
             echo ""
             echo "### Output files"
             echo ""
@@ -324,9 +332,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: |
-            ${{ env.OUTPUT_DIR }}/**
-            !${{ env.OUTPUT_DIR }}/.gitkeep
+          path: ${{ env.ARCHIVE_PATH != '' && env.ARCHIVE_PATH || format('{0}/**', env.OUTPUT_DIR) }}
           retention-days: 14
           if-no-files-found: warn
 
@@ -335,7 +341,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "${OUTPUT_DIR}"
+          if [ -n "${ARCHIVE_PATH:-}" ] && [ -f "${ARCHIVE_PATH}" ]; then
+            git add -- "${ARCHIVE_PATH}"
+          else
+            git add "${OUTPUT_DIR}"
+          fi
           if git diff --cached --quiet; then
             echo "No new output files to commit."
           else
@@ -349,7 +359,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="media-${OPERATION}-run-${GITHUB_RUN_NUMBER}"
-          mapfile -t ASSETS < <(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          if [ -n "${ARCHIVE_PATH:-}" ] && [ -f "${ARCHIVE_PATH}" ]; then
+            ASSETS=("${ARCHIVE_PATH}")
+          else
+            mapfile -t ASSETS < <(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' | sort)
+          fi
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "No output assets to release."
             exit 0

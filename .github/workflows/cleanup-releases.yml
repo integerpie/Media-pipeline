@@ -22,10 +22,10 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: "Preview only (turn off to permanently delete)"
+        description: "Preview only without deleting (check to dry-run)"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -59,6 +59,9 @@ jobs:
 
           REL_COUNT="$(echo "${MATCHED}" | jq 'length')"
           echo "Matched ${REL_COUNT} release(s)."
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "NOTE: dry_run is TRUE — previewing only, nothing will be deleted."
+          fi
 
           {
             echo "## Cleanup Releases Summary"
@@ -68,6 +71,10 @@ jobs:
             echo "- **Dry run:** \`${DRY_RUN}\`"
             echo "- **Matched releases:** ${REL_COUNT}"
             echo ""
+            if [ "${DRY_RUN}" = "true" ]; then
+              echo "> **Dry run was enabled — nothing was deleted.** Uncheck \`dry_run\` to permanently delete."
+              echo ""
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "${REL_COUNT}" -eq 0 ]; then
@@ -81,16 +88,13 @@ jobs:
             echo "| --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          DELETED_ASSETS=0
-          DELETED_RELEASES=0
-
-          echo "${MATCHED}" | jq -c '.[]' | while IFS= read -r rel; do
+          while IFS= read -r rel; do
             TAG="$(echo "${rel}" | jq -r '.tag_name')"
             ASSET_COUNT="$(echo "${rel}" | jq '.assets | length')"
             echo "Processing release '${TAG}' (${ASSET_COUNT} asset(s))..."
 
             if [ "${ASSET_COUNT}" -gt 0 ]; then
-              echo "${rel}" | jq -c '.assets[]' | while IFS= read -r asset; do
+              while IFS= read -r asset; do
                 ASSET_ID="$(echo "${asset}" | jq -r '.id')"
                 ASSET_NAME="$(echo "${asset}" | jq -r '.name')"
                 if [ "${DRY_RUN}" = "true" ]; then
@@ -98,11 +102,10 @@ jobs:
                   echo "| \`${TAG}\` | would delete asset | \`${ASSET_NAME}\` |" >> "$GITHUB_STEP_SUMMARY"
                 else
                   echo "  Deleting asset: ${ASSET_NAME} (id=${ASSET_ID})"
-                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" </dev/null
                   echo "| \`${TAG}\` | deleted asset | \`${ASSET_NAME}\` |" >> "$GITHUB_STEP_SUMMARY"
                 fi
-                DELETED_ASSETS=$((DELETED_ASSETS + 1))
-              done
+              done < <(echo "${rel}" | jq -c '.assets[]')
             else
               echo "  No assets in '${TAG}'."
             fi
@@ -113,14 +116,13 @@ jobs:
                 echo "| \`${TAG}\` | would delete release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               else
                 if [ "${DELETE_TAGS}" = "true" ]; then
-                  gh release delete "${TAG}" --yes --cleanup-tag
+                  gh release delete "${TAG}" --yes --cleanup-tag </dev/null
                 else
-                  gh release delete "${TAG}" --yes
+                  gh release delete "${TAG}" --yes </dev/null
                 fi
                 echo "| \`${TAG}\` | deleted release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               fi
-              DELETED_RELEASES=$((DELETED_RELEASES + 1))
             fi
-          done
+          done < <(echo "${MATCHED}" | jq -c '.[]')
 
           echo "Done."
