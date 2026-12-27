@@ -465,21 +465,36 @@ jobs:
           fetch-depth: 2
           lfs: true
 
-      - name: Install FFmpeg
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip
-
       - name: Find newly added or modified media files
         id: changed
+        env:
+          BEFORE_SHA: \${{ github.event.before }}
+          AFTER_SHA: \${{ github.sha }}
         run: |
           chmod +x scripts/*.sh
           mkdir -p "${outputDir}"
-          git diff --name-only --diff-filter=AM HEAD~1 HEAD -- "${inputDir}/" > /tmp/changed_files.txt || true
+          if [ -n "\${BEFORE_SHA}" ] && [ "\${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "\${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="\${BEFORE_SHA}..\${AFTER_SHA}"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          git -c core.quotepath=false diff --name-only --diff-filter=AM \${RANGE} -- "${inputDir}/" \\
+            | grep -iE '\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|ogg|opus|aac)$' \\
+            > /tmp/changed_files.txt || true
           COUNT=$(wc -l < /tmp/changed_files.txt | tr -d ' ')
           echo "count=\${COUNT}" >> "$GITHUB_OUTPUT"
-          echo "Detected \${COUNT} changed file(s) in ${inputDir}/"
-          cat /tmp/changed_files.txt
+          if [ "\${COUNT}" = "0" ]; then
+            echo "No added or modified media files (deletions are ignored). Skipping FFmpeg and conversion."
+          else
+            echo "Detected \${COUNT} added/modified media file(s) in ${inputDir}/:"
+            cat /tmp/changed_files.txt
+          fi
+
+      - name: Install FFmpeg
+        if: steps.changed.outputs.count != '0'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip
 
       - name: Inspect and convert changed files
         if: steps.changed.outputs.count != '0'
@@ -795,6 +810,148 @@ jobs:
           done
 
           echo "Done."
+`;
+}
+
+function generateCleanupInboxYaml(config: WorkflowConfig): string {
+  const inputDir = config.inputDir.replace(/\/+$/, '') || 'input';
+  const outputDir = config.outputDir.replace(/\/+$/, '') || 'output';
+  return `name: Cleanup Inbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_folder:
+        description: "Which folder(s) to clear"
+        required: true
+        type: choice
+        default: input
+        options:
+          - input
+          - output
+          - both
+      file_pattern:
+        description: "Optional filename pattern (e.g. *, *.mp4, *.png)"
+        required: false
+        type: string
+        default: "*"
+      older_than_days:
+        description: "Only delete files committed more than N days ago (0 = delete all)"
+        required: false
+        type: string
+        default: "0"
+      dry_run:
+        description: "Preview only (turn off to permanently delete & commit)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup-inbox:
+    name: Clear Media Inbox
+    runs-on: ${config.runnerOs}
+    timeout-minutes: 10
+
+    env:
+      TARGET: \${{ inputs.target_folder }}
+      PATTERN: \${{ inputs.file_pattern || '*' }}
+      OLDER_DAYS: \${{ inputs.older_than_days || '0' }}
+      DRY_RUN: \${{ inputs.dry_run }}
+      INPUT_DIR: "${inputDir}"
+      OUTPUT_DIR: "${outputDir}"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Clean matching files from inbox
+        run: |
+          set -euo pipefail
+
+          DIRS=()
+          case "\${TARGET}" in
+            input)  DIRS=("\${INPUT_DIR}") ;;
+            output) DIRS=("\${OUTPUT_DIR}") ;;
+            both)   DIRS=("\${INPUT_DIR}" "\${OUTPUT_DIR}") ;;
+            *) echo "Invalid target_folder: \${TARGET}" >&2; exit 1 ;;
+          esac
+
+          CUTOFF_TS=0
+          if [[ "\${OLDER_DAYS}" =~ ^[0-9]+$ ]] && [ "\${OLDER_DAYS}" -gt 0 ]; then
+            CUTOFF_TS=$(( $(date -u +%s) - OLDER_DAYS * 86400 ))
+          fi
+
+          TO_DELETE="/tmp/inbox_delete_list.txt"
+          : > "\${TO_DELETE}"
+
+          for dir in "\${DIRS[@]}"; do
+            [ -d "\${dir}" ] || continue
+            while IFS= read -r -d '' file; do
+              base="$(basename "\${file}")"
+              if [ "\${base}" = ".gitkeep" ] || [ "\${base}" = "README.md" ]; then
+                continue
+              fi
+              if [ "\${CUTOFF_TS}" -gt 0 ]; then
+                FILE_TS="$(git log -1 --format=%ct -- "\${file}" 2>/dev/null || echo 0)"
+                if [ "\${FILE_TS}" -ge "\${CUTOFF_TS}" ]; then
+                  continue
+                fi
+              fi
+              printf '%s\\n' "\${file}" >> "\${TO_DELETE}"
+            done < <(find "\${dir}" -type f -iname "\${PATTERN}" -print0 | sort -z)
+          done
+
+          COUNT="$(wc -l < "\${TO_DELETE}" | tr -d ' ')"
+
+          {
+            echo "## Cleanup Inbox Summary"
+            echo ""
+            echo "- **Target folder:** \\\`\${TARGET}\\\`"
+            echo "- **Pattern:** \\\`\${PATTERN}\\\`"
+            echo "- **Older than (days):** \${OLDER_DAYS}"
+            echo "- **Dry run:** \\\`\${DRY_RUN}\\\`"
+            echo "- **Matched files:** \${COUNT}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "\${COUNT}" -eq 0 ]; then
+            echo "Inbox is already clean — no matching files found."
+            echo "No matching files found." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "| File | Size | Action |"
+            echo "| --- | ---: | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r file; do
+            size="$(du -h "\${file}" | awk '{print $1}')"
+            if [ "\${DRY_RUN}" = "true" ]; then
+              echo "[DRY RUN] Would delete: \${file} (\${size})"
+              echo "| \\\`\${file}\\\` | \${size} | would delete |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Deleting: \${file} (\${size})"
+              git rm -f -- "\${file}"
+              echo "| \\\`\${file}\\\` | \${size} | deleted |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < "\${TO_DELETE}"
+
+          if [ "\${DRY_RUN}" != "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if git diff --cached --quiet; then
+              echo "Nothing staged to commit."
+            else
+              git commit -m "chore(media): cleanup \${TARGET} (\${COUNT} file(s)) [skip ci]"
+              git push
+            fi
+          fi
 `;
 }
 
@@ -1500,6 +1657,7 @@ Ready-to-push GitHub Actions media processing repository generated with **MediaF
 ${config.triggers.onPushToInput ? `- **\`.github/workflows/auto-process.yml\`** — Automatically inspects and converts files pushed into \`${config.inputDir}/\`.` : ''}
 ${config.triggers.parallelMatrixWorkflow ? `- **\`.github/workflows/batch-matrix.yml\`** — Parallel matrix fan-out to process many files simultaneously.` : ''}
 ${config.triggers.cleanupReleasesWorkflow ? `- **\`.github/workflows/cleanup-releases.yml\`** — Deletes all uploaded asset files (and optionally releases/tags) from GitHub Releases with dry-run preview.` : ''}
+${config.triggers.cleanupInboxWorkflow ? `- **\`.github/workflows/cleanup-inbox.yml\`** — Clears files from \`${config.inputDir}/\`, \`${config.outputDir}/\`, or both (keeping \`.gitkeep\`) with pattern, age, and dry-run options.` : ''}
 
 ## Available Menu Operations (${ops.length})
 
@@ -1603,6 +1761,15 @@ export function generateRepositoryFiles(config: WorkflowConfig): GeneratedFile[]
       language: 'yaml',
       content: generateCleanupReleasesYaml(config),
       description: 'Deletes all asset files (and optionally releases/tags) from GitHub Releases with dry-run safety.',
+    });
+  }
+
+  if (config.triggers.cleanupInboxWorkflow) {
+    files.push({
+      path: '.github/workflows/cleanup-inbox.yml',
+      language: 'yaml',
+      content: generateCleanupInboxYaml(config),
+      description: `Clears files from ${inputDir}/, ${outputDir}/, or both while preserving .gitkeep.`,
     });
   }
 

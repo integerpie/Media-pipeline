@@ -323,6 +323,20 @@ export function OperationsView({
                 }
               />
               <ToggleRow
+                label="Cleanup Inbox Workflow"
+                description={`Adds cleanup-inbox.yml to clear files from ${config.inputDir}/, ${config.outputDir}/, or both (keeping .gitkeep) with age, pattern, and dry-run options.`}
+                checked={config.triggers.cleanupInboxWorkflow}
+                onToggle={() =>
+                  onChange({
+                    ...config,
+                    triggers: {
+                      ...config.triggers,
+                      cleanupInboxWorkflow: !config.triggers.cleanupInboxWorkflow,
+                    },
+                  })
+                }
+              />
+              <ToggleRow
                 label="Trigger on Published Release"
                 description="Runs the main workflow whenever a new GitHub Release is published."
                 checked={config.triggers.onRelease}
@@ -1218,6 +1232,11 @@ export function OperationsView({
             {config.triggers.cleanupReleasesWorkflow && (
               <>
                 , <span className="font-mono text-slate-700">cleanup-releases.yml</span>
+              </>
+            )}
+            {config.triggers.cleanupInboxWorkflow && (
+              <>
+                , <span className="font-mono text-slate-700">cleanup-inbox.yml</span>
               </>
             )}
             , plus shell scripts and README.

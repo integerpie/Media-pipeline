@@ -24,21 +24,36 @@ jobs:
           fetch-depth: 2
           lfs: true
 
-      - name: Install FFmpeg
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip
-
       - name: Find newly added or modified media files
         id: changed
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
           chmod +x scripts/*.sh
           mkdir -p "output"
-          git diff --name-only --diff-filter=AM HEAD~1 HEAD -- "input/" > /tmp/changed_files.txt || true
+          if [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BEFORE_SHA}..${AFTER_SHA}"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          git -c core.quotepath=false diff --name-only --diff-filter=AM ${RANGE} -- "input/" \
+            | grep -iE '\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|ogg|opus|aac)$' \
+            > /tmp/changed_files.txt || true
           COUNT=$(wc -l < /tmp/changed_files.txt | tr -d ' ')
           echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
-          echo "Detected ${COUNT} changed file(s) in input/"
-          cat /tmp/changed_files.txt
+          if [ "${COUNT}" = "0" ]; then
+            echo "No added or modified media files (deletions are ignored). Skipping FFmpeg and conversion."
+          else
+            echo "Detected ${COUNT} added/modified media file(s) in input/:"
+            cat /tmp/changed_files.txt
+          fi
+
+      - name: Install FFmpeg
+        if: steps.changed.outputs.count != '0'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip
 
       - name: Inspect and convert changed files
         if: steps.changed.outputs.count != '0'
