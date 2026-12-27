@@ -12,7 +12,8 @@
     "onRelease": false,
     "parallelMatrixWorkflow": true,
     "cleanupReleasesWorkflow": true,
-    "cleanupInboxWorkflow": true
+    "cleanupInboxWorkflow": true,
+    "youtubeToMp3Workflow": true
   },
   "delivery": "artifact_and_commit",
   "artifactRetentionDays": 14,

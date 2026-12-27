@@ -337,6 +337,20 @@ export function OperationsView({
                 }
               />
               <ToggleRow
+                label="YouTube to MP3 Workflow"
+                description="Adds youtube-to-mp3.yml with bitrate selection, audio splitting (by minutes, parts, or chapters), optional YTDLP_COOKIES secret, and Release publishing."
+                checked={config.triggers.youtubeToMp3Workflow}
+                onToggle={() =>
+                  onChange({
+                    ...config,
+                    triggers: {
+                      ...config.triggers,
+                      youtubeToMp3Workflow: !config.triggers.youtubeToMp3Workflow,
+                    },
+                  })
+                }
+              />
+              <ToggleRow
                 label="Trigger on Published Release"
                 description="Runs the main workflow whenever a new GitHub Release is published."
                 checked={config.triggers.onRelease}
@@ -1237,6 +1251,11 @@ export function OperationsView({
             {config.triggers.cleanupInboxWorkflow && (
               <>
                 , <span className="font-mono text-slate-700">cleanup-inbox.yml</span>
+              </>
+            )}
+            {config.triggers.youtubeToMp3Workflow && (
+              <>
+                , <span className="font-mono text-slate-700">youtube-to-mp3.yml</span>
               </>
             )}
             , plus shell scripts and README.

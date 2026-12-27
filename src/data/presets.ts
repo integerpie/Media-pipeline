@@ -16,6 +16,7 @@ export const DEFAULT_WORKFLOW_CONFIG: WorkflowConfig = {
     parallelMatrixWorkflow: true,
     cleanupReleasesWorkflow: true,
     cleanupInboxWorkflow: true,
+    youtubeToMp3Workflow: true,
   },
   delivery: 'artifact_and_commit',
   artifactRetentionDays: 14,
@@ -110,6 +111,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         parallelMatrixWorkflow: true,
         cleanupReleasesWorkflow: true,
         cleanupInboxWorkflow: true,
+        youtubeToMp3Workflow: false,
       },
       frames: {
         ...DEFAULT_WORKFLOW_CONFIG.frames,
@@ -219,6 +221,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         parallelMatrixWorkflow: true,
         cleanupReleasesWorkflow: true,
         cleanupInboxWorkflow: true,
+        youtubeToMp3Workflow: true,
       },
       conversion: {
         ...DEFAULT_WORKFLOW_CONFIG.conversion,
@@ -269,6 +272,7 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
         parallelMatrixWorkflow: false,
         cleanupReleasesWorkflow: true,
         cleanupInboxWorkflow: true,
+        youtubeToMp3Workflow: false,
       },
       conversion: {
         ...DEFAULT_WORKFLOW_CONFIG.conversion,

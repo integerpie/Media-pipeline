@@ -1,0 +1,158 @@
+name: YouTube to MP3
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "YouTube video URL (or any yt-dlp supported URL)"
+        required: true
+        type: string
+      audio_bitrate:
+        description: "MP3 audio bitrate"
+        required: true
+        type: choice
+        default: "192k"
+        options:
+          - 64k
+          - 96k
+          - 128k
+          - 160k
+          - 192k
+          - 256k
+          - 320k
+      split_mode:
+        description: "Split audio into multiple parts?"
+        required: true
+        type: choice
+        default: none
+        options:
+          - none
+          - by_duration
+          - by_parts
+          - by_chapters
+      split_value:
+        description: "Minutes per part (by_duration) or number of parts (by_parts)"
+        required: false
+        type: string
+        default: "10"
+      zip_when_split:
+        description: "Bundle split parts into a single .zip archive"
+        required: false
+        type: boolean
+        default: true
+      output_delivery:
+        description: "Where to publish the converted MP3 / zip"
+        required: false
+        type: choice
+        default: release
+        options:
+          - release
+          - artifact
+          - commit
+          - artifact_and_commit
+
+permissions:
+  contents: write
+
+jobs:
+  youtube-to-mp3:
+    name: Download & Convert to MP3
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      YT_URL: ${{ inputs.url }}
+      AUDIO_BITRATE: ${{ inputs.audio_bitrate }}
+      SPLIT_MODE: ${{ inputs.split_mode }}
+      SPLIT_VALUE: ${{ inputs.split_value || '10' }}
+      ZIP_WHEN_SPLIT: ${{ inputs.zip_when_split }}
+      DELIVERY: ${{ inputs.output_delivery }}
+      OUTPUT_DIR: "output"
+      YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & latest yt-dlp
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq zip python3-pip
+          python3 -m pip install --quiet --upgrade --break-system-packages yt-dlp
+          yt-dlp --version
+
+      - name: Download YouTube audio & convert to MP3
+        run: |
+          chmod +x scripts/*.sh
+          mkdir -p "${OUTPUT_DIR}"
+          ./scripts/youtube_to_mp3.sh "${YT_URL}" "${OUTPUT_DIR}"
+
+      - name: Generate job summary report
+        run: |
+          {
+            echo "## YouTube to MP3 Summary"
+            echo ""
+            echo "- **URL:** ${YT_URL}"
+            echo "- **Bitrate:** \`${AUDIO_BITRATE}\`"
+            echo "- **Split mode:** \`${SPLIT_MODE}\`"
+            if [ "${SPLIT_MODE}" = "by_duration" ]; then
+              echo "- **Chunk length:** ${SPLIT_VALUE} min"
+            elif [ "${SPLIT_MODE}" = "by_parts" ]; then
+              echo "- **Parts:** ${SPLIT_VALUE}"
+            fi
+            echo "- **Delivery:** \`${DELIVERY}\`"
+            echo ""
+            echo "### Output files"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | ---: |"
+            find "${OUTPUT_DIR}" -maxdepth 2 -type f ! -name '.gitkeep' | sort | while read -r f; do
+              size="$(du -h "$f" | awk '{print $1}')"
+              echo "| \`$f\` | $size |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        if: ${{ env.DELIVERY == 'artifact' || env.DELIVERY == 'artifact_and_commit' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PUBLISH_NAME }}
+          path: ${{ env.PUBLISH_PATH }}
+          retention-days: 14
+
+      - name: Commit output back to repository
+        if: ${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f "${PUBLISH_PATH}" ]; then
+            git add -- "${PUBLISH_PATH}"
+          else
+            git add "${OUTPUT_DIR}"
+          fi
+          if git diff --cached --quiet; then
+            echo "No new output to commit."
+          else
+            git commit -m "chore(media): youtube-to-mp3 output [skip ci]"
+            git push
+          fi
+
+      - name: Publish to GitHub Release
+        if: ${{ env.DELIVERY == 'release' }}
+        run: |
+          TAG="yt-mp3-run-${GITHUB_RUN_NUMBER}"
+          if [ -f "${PUBLISH_PATH}" ]; then
+            ASSETS=("${PUBLISH_PATH}")
+          else
+            mapfile -t ASSETS < <(find "${OUTPUT_DIR}" -maxdepth 2 -type f ! -name '.gitkeep' | sort)
+          fi
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No files to publish." >&2
+            exit 1
+          fi
+          gh release create "${TAG}" "${ASSETS[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "YouTube MP3: ${PUBLISH_NAME}" \
+            --notes "Converted at ${AUDIO_BITRATE} from ${YT_URL}"

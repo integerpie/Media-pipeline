@@ -80,6 +80,7 @@ export interface WorkflowConfig {
     parallelMatrixWorkflow: boolean;
     cleanupReleasesWorkflow: boolean;
     cleanupInboxWorkflow: boolean;
+    youtubeToMp3Workflow: boolean;
   };
   delivery: OutputDelivery;
   artifactRetentionDays: number;

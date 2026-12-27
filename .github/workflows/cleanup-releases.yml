@@ -116,9 +116,9 @@ jobs:
                 echo "| \`${TAG}\` | would delete release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               else
                 if [ "${DELETE_TAGS}" = "true" ]; then
-                  gh release delete "${TAG}" --yes --cleanup-tag </dev/null
+                  gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag </dev/null
                 else
-                  gh release delete "${TAG}" --yes </dev/null
+                  gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --yes </dev/null
                 fi
                 echo "| \`${TAG}\` | deleted release | tag cleanup: ${DELETE_TAGS} |" >> "$GITHUB_STEP_SUMMARY"
               fi
