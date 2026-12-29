@@ -65,6 +65,19 @@ on:
           - artifact
           - commit
           - artifact_and_commit
+      skip_processed:
+        description: "Skip files already processed with this operation & format"
+        required: false
+        type: boolean
+        default: true
+      after_processing:
+        description: "Cleanup input folder after successful processing (keep or delete_input)"
+        required: false
+        type: choice
+        default: keep
+        options:
+          - keep
+          - delete_input
 
 permissions:
   contents: write
@@ -76,24 +89,82 @@ jobs:
     outputs:
       files: ${{ steps.list.outputs.files }}
       has_files: ${{ steps.list.outputs.has_files }}
+    env:
+      OP: ${{ inputs.operation }}
+      INPUT_FOLDER: ${{ inputs.input_folder }}
+      VIDEO_FORMAT: ${{ inputs.video_format }}
+      AUDIO_FORMAT: ${{ inputs.audio_format }}
+      FRAME_MODE: ${{ inputs.frame_mode }}
+      FRAME_VALUE: ${{ inputs.frame_value }}
+      SKIP_PROCESSED: ${{ inputs.skip_processed }}
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
+          lfs: false
       - id: list
         run: |
-          JSON=$(find "${{ inputs.input_folder }}" -maxdepth 3 -type f \
-            \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \
-               -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \
-               -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \) \
-            | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          set -euo pipefail
+          case "${OP}" in
+            convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
+            convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
+            extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
+            inspect_metadata) TARGET_KEY="meta" ;;
+            *) TARGET_KEY="default" ;;
+          esac
+
+          STATE_FILE=".mediaflow/processed.json"
+          if [ ! -f "${STATE_FILE}" ]; then
+            STATE_JSON="{}"
+          else
+            STATE_JSON="$(cat "${STATE_FILE}")"
+          fi
+
+          TO_PROCESS=()
+          SKIPPED=0
+          TOTAL=0
+
+          while IFS= read -r -d '' f; do
+            TOTAL=$((TOTAL + 1))
+            if [ "${SKIP_PROCESSED}" = "true" ]; then
+              SHA="$(git ls-tree HEAD -- "$f" | awk '{print $3}')"
+              if [ -z "${SHA}" ]; then
+                SHA="$(git hash-object -- "$f")"
+              fi
+              KEY="${OP}|${TARGET_KEY}|${f}|${SHA}"
+              if echo "${STATE_JSON}" | jq -e --arg k "${KEY}" 'has($k)' >/dev/null 2>&1; then
+                echo "Skipping already processed: $f"
+                SKIPPED=$((SKIPPED + 1))
+                continue
+              fi
+            fi
+            TO_PROCESS+=("$f")
+          done < <(find "${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \
+            | tr '\0' '\n' \
+            | grep -iE '\.(mp4|mov|mkv|webm|avi|mp3|wav|flac|m4a|ogg|opus)$' \
+            | sort \
+            | tr '\n' '\0' || true)
+
+          if [ "${#TO_PROCESS[@]}" -gt 0 ]; then
+            JSON="$(printf '%s\n' "${TO_PROCESS[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+          else
+            JSON="[]"
+          fi
+
           echo "files=${JSON}" >> "$GITHUB_OUTPUT"
-          COUNT=$(echo "${JSON}" | jq 'length')
-          echo "Found ${COUNT} media file(s)"
+          COUNT="${#TO_PROCESS[@]}"
+          echo "Total found: ${TOTAL} | Skipped (already processed): ${SKIPPED} | To process: ${COUNT}"
+
           if [ "${COUNT}" -gt 0 ]; then
             echo "has_files=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_files=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Parallel Batch Summary"
+              echo ""
+              echo "No new files to process (${SKIPPED} of ${TOTAL} file(s) already processed for \`${OP}\` / \`${TARGET_KEY}\`)."
+              echo ""
+              echo "Set \`skip_processed\` to \`false\` to reprocess existing files."
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
   process:
@@ -108,6 +179,7 @@ jobs:
       matrix:
         file: ${{ fromJSON(needs.discover.outputs.files) }}
     env:
+      OP: ${{ inputs.operation }}
       VIDEO_FORMAT: ${{ inputs.video_format }}
       VIDEO_CODEC: "libx264"
       AUDIO_FORMAT: ${{ inputs.audio_format }}
@@ -141,7 +213,6 @@ jobs:
         run: |
           chmod +x scripts/*.sh
           mkdir -p "output"
-          OP="${{ inputs.operation }}"
           SRC="${{ matrix.file }}"
           if [ "${OP}" = "extract_frames" ]; then
             ./scripts/extract_frames.sh "${SRC}" "output/frames"
@@ -150,6 +221,22 @@ jobs:
           else
             ./scripts/convert_media.sh "${OP}" "${SRC}" "output"
           fi
+
+          case "${OP}" in
+            convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
+            convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
+            extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
+            inspect_metadata) TARGET_KEY="meta" ;;
+            *) TARGET_KEY="default" ;;
+          esac
+          SHA="$(git ls-tree HEAD -- "${SRC}" | awk '{print $3}')"
+          if [ -z "${SHA}" ]; then
+            SHA="$(git hash-object -- "${SRC}")"
+          fi
+          KEY="${OP}|${TARGET_KEY}|${SRC}|${SHA}"
+          mkdir -p _done
+          jq -n --arg key "${KEY}" --arg file "${SRC}" --arg sha "${SHA}" --arg op "${OP}" \
+            '{key: $key, file: $file, sha: $sha, op: $op}' > "_done/entry-${{ strategy.job-index }}.json"
       - name: Stage worker output
         uses: actions/upload-artifact@v4
         with:
@@ -157,6 +244,12 @@ jobs:
           path: |
             output/**
             !output/.gitkeep
+          retention-days: 1
+      - name: Stage processed record
+        uses: actions/upload-artifact@v4
+        with:
+          name: done-${{ strategy.job-index }}
+          path: _done/entry-${{ strategy.job-index }}.json
           retention-days: 1
 
   publish:
@@ -168,11 +261,13 @@ jobs:
     env:
       OP: ${{ inputs.operation }}
       DELIVERY: ${{ inputs.output_delivery }}
+      AFTER_PROCESSING: ${{ inputs.after_processing }}
       OUTPUT_DIR: "output"
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-        if: ${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
+        with:
+          lfs: false
 
       - name: Download all staged worker outputs
         uses: actions/download-artifact@v4
@@ -180,6 +275,14 @@ jobs:
           pattern: staging-*
           merge-multiple: true
           path: _staging
+
+      - name: Download processed records
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: done-*
+          merge-multiple: true
+          path: _done
 
       - name: Create combined zip archive
         run: |
@@ -226,6 +329,7 @@ jobs:
             echo ""
             echo "- **Operation:** \`${OP}\`"
             echo "- **Delivery:** \`${DELIVERY}\`"
+            echo "- **After processing:** \`${AFTER_PROCESSING}\`"
             echo "- **Published archive:** \`${ARCHIVE}\` ($(du -h "${ARCHIVE}" | awk '{print $1}'))"
             echo ""
             echo "### Included contents"
@@ -255,19 +359,6 @@ jobs:
           path: ${{ env.ARCHIVE_PATH }}
           retention-days: 14
 
-      - name: Commit zip back to repository
-        if: ${{ env.DELIVERY == 'commit' || env.DELIVERY == 'artifact_and_commit' }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- "${ARCHIVE_PATH}"
-          if git diff --cached --quiet; then
-            echo "No new archive to commit."
-          else
-            git commit -m "chore(media): batch ${OP} archive [skip ci]"
-            git push
-          fi
-
       - name: Publish zip to GitHub Release
         if: ${{ env.DELIVERY == 'release' }}
         run: |
@@ -277,3 +368,49 @@ jobs:
             --target "${GITHUB_SHA}" \
             --title "Batch Output: ${OP} (#${GITHUB_RUN_NUMBER})" \
             --notes "Combined zip archive generated by Parallel Batch Matrix."
+
+      - name: Commit zip, processed history & optional input cleanup
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          CHANGED="false"
+          if [ "${DELIVERY}" = "commit" ] || [ "${DELIVERY}" = "artifact_and_commit" ]; then
+            git add -- "${ARCHIVE_PATH}"
+            CHANGED="true"
+          fi
+
+          if [ -d "_done" ] && [ -n "$(find _done -maxdepth 1 -type f -name 'entry-*.json')" ]; then
+            mkdir -p .mediaflow
+            STATE_FILE=".mediaflow/processed.json"
+            [ -f "${STATE_FILE}" ] || echo "{}" > "${STATE_FILE}"
+            NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            TMP_STATE="$(mktemp)"
+            cp "${STATE_FILE}" "${TMP_STATE}"
+
+            for rec in _done/entry-*.json; do
+              KEY="$(jq -r '.key' "${rec}")"
+              SRC_FILE="$(jq -r '.file' "${rec}")"
+              NEXT_STATE="$(mktemp)"
+              jq --arg k "${KEY}" --arg ts "${NOW}" '.[$k] = $ts' "${TMP_STATE}" > "${NEXT_STATE}"
+              mv "${NEXT_STATE}" "${TMP_STATE}"
+
+              if [ "${AFTER_PROCESSING}" = "delete_input" ] && [ -f "${SRC_FILE}" ]; then
+                echo "Deleting processed input file: ${SRC_FILE}"
+                git rm -f -- "${SRC_FILE}"
+              fi
+            done
+
+            mv "${TMP_STATE}" "${STATE_FILE}"
+            git add -- "${STATE_FILE}"
+            CHANGED="true"
+          fi
+
+          if [ "${CHANGED}" = "true" ] && ! git diff --cached --quiet; then
+            git commit -m "chore(media): batch ${OP} state & output [skip ci]"
+            git pull --rebase --autostash
+            git push
+          else
+            echo "No repository changes to commit."
+          fi
