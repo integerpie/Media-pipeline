@@ -17,6 +17,11 @@ on:
           - concat_videos
           - compress_size
           - normalize_audio
+          - boost_volume
+          - enhance_voice
+          - reduce_noise
+          - audio_fade
+          - split_audio
           - remove_silence
           - add_watermark
           - burn_subtitles
@@ -156,7 +161,7 @@ on:
         type: string
         default: ""
       extra_param:
-        description: "Extra arg (target MB, speed e.g. 2.0, LUFS e.g. -14, rotate90/hflip/vflip/crop16x9/crop9x16, watermark text/path, or SRT path)"
+        description: "Extra arg (+10dB/auto for boost, light/medium/strong for noise, sec for fade, mins for split, LUFS, target MB, speed, or SRT)"
         required: false
         type: string
         default: ""

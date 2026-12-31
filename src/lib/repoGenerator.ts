@@ -15,7 +15,7 @@ export function getEnabledOperations(config: WorkflowConfig): string[] {
   if (e.trim) ops.push('trim_clip');
   if (e.concat) ops.push('concat_videos');
   if (e.compressTargetSize) ops.push('compress_size');
-  if (e.loudnessNormalize) ops.push('normalize_audio');
+  if (e.loudnessNormalize) ops.push('normalize_audio', 'boost_volume', 'enhance_voice', 'reduce_noise', 'audio_fade', 'split_audio');
   if (e.silenceRemove) ops.push('remove_silence');
   if (e.watermark) ops.push('add_watermark');
   if (e.subtitlesBurn) ops.push('burn_subtitles');
@@ -244,7 +244,7 @@ ${indentList(audioFmts)}
         type: string
         default: "${config.frames.endTime}"
       extra_param:
-        description: "Extra arg (target MB, speed e.g. 2.0, LUFS e.g. -14, rotate90/hflip/vflip/crop16x9/crop9x16, watermark text/path, or SRT path)"
+        description: "Extra arg (+10dB/auto for boost, light/medium/strong for noise, sec for fade, mins for split, LUFS, target MB, speed, or SRT)"
         required: false
         type: string
         default: ""
@@ -626,6 +626,13 @@ on:
           - convert_video
           - convert_audio
           - extract_audio
+          - boost_volume
+          - normalize_audio
+          - enhance_voice
+          - reduce_noise
+          - remove_silence
+          - audio_fade
+          - split_audio
           - extract_frames
           - inspect_metadata
       input_folder:
@@ -659,6 +666,11 @@ ${config.conversion.enabledAudioFormats.map((f) => `          - ${f}`).join('\n'
         description: "Frame parameter (interval seconds, count, threshold, or COLSxROWS)"
         type: string
         default: "${defaultFrameValue(config)}"
+      audio_param:
+        description: "Audio op value: +10dB/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        required: false
+        type: string
+        default: "+10dB"
       output_delivery:
         description: "Where to publish the combined zip archive"
         type: choice
@@ -699,6 +711,7 @@ jobs:
       AUDIO_FORMAT: \${{ inputs.audio_format }}
       FRAME_MODE: \${{ inputs.frame_mode }}
       FRAME_VALUE: \${{ inputs.frame_value }}
+      AUDIO_PARAM: \${{ inputs.audio_param }}
       SKIP_PROCESSED: \${{ inputs.skip_processed }}
     steps:
       - uses: actions/checkout@v4
@@ -711,6 +724,7 @@ jobs:
             convert_video) TARGET_KEY="\${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="\${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="\${FRAME_MODE}:\${FRAME_VALUE}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="\${AUDIO_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
@@ -743,7 +757,7 @@ jobs:
             TO_PROCESS+=("$f")
           done < <(find "\${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \\
             | tr '\\0' '\\n' \\
-            | grep -iE '\\.(mp4|mov|mkv|webm|avi|mp3|wav|flac|m4a|ogg|opus)$' \\
+            | grep -iE '\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \\
             | sort \\
             | tr '\\n' '\\0' || true)
 
@@ -794,6 +808,8 @@ jobs:
       AUDIO_BITRATE: "${config.conversion.defaultAudioBitrate}"
       AUDIO_SAMPLE_RATE: "${config.conversion.defaultSampleRate}"
       AUDIO_CHANNELS: "${config.conversion.defaultChannels}"
+      EXTRA_PARAM: \${{ inputs.audio_param }}
+      DEFAULT_LUFS: "${config.extras.defaultLufs}"
       WEB_FASTSTART: "${config.conversion.webFastStart}"
       GIF_PALETTE: "${config.conversion.gifHighQualityPalette}"
       GIF_FPS: "${config.conversion.gifFps}"
@@ -817,18 +833,26 @@ jobs:
           chmod +x scripts/*.sh
           mkdir -p "${outputDir}"
           SRC="\${{ matrix.file }}"
-          if [ "\${OP}" = "extract_frames" ]; then
-            ./scripts/extract_frames.sh "\${SRC}" "${outputDir}/frames"
-          elif [ "\${OP}" = "inspect_metadata" ]; then
-            ./scripts/inspect_media.sh "\${SRC}" "${outputDir}"
-          else
-            ./scripts/convert_media.sh "\${OP}" "\${SRC}" "${outputDir}"
-          fi
+          case "\${OP}" in
+            extract_frames)
+              ./scripts/extract_frames.sh "\${SRC}" "${outputDir}/frames"
+              ;;
+            inspect_metadata)
+              ./scripts/inspect_media.sh "\${SRC}" "${outputDir}"
+              ;;
+            convert_video|convert_audio|extract_audio)
+              ./scripts/convert_media.sh "\${OP}" "\${SRC}" "${outputDir}"
+              ;;
+            *)
+              ./scripts/extra_ops.sh "\${OP}" "\${SRC}" "${outputDir}"
+              ;;
+          esac
 
           case "\${OP}" in
             convert_video) TARGET_KEY="\${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="\${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="\${FRAME_MODE}:\${FRAME_VALUE}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="\${EXTRA_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
@@ -2049,15 +2073,58 @@ DEFAULT_SPEED="\${DEFAULT_SPEED:-2}"
 
 mkdir -p "\${OUTPUT_DIR}"
 
-first_media_file() {
+list_media_files() {
   if [ -f "\${INPUT_PATH}" ]; then
-    echo "\${INPUT_PATH}"
+    printf '%s\\0' "\${INPUT_PATH}"
   else
     find "\${INPUT_PATH}" -type f \\
-      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" \\
+      \\( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" -o -iname "*.m4v" \\
          -o -iname "*.avi" -o -iname "*.mp3" -o -iname "*.wav" -o -iname "*.flac" \\
-         -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.opus" \\) | sort | head -n 1
+         -o -iname "*.m4a" -o -iname "*.aac" -o -iname "*.ogg" -o -iname "*.opus" \\) -print0 | sort -z
   fi
+}
+
+first_media_file() {
+  local f=""
+  IFS= read -r -d '' f < <(list_media_files) || true
+  if [ -z "\${f}" ]; then
+    echo "No media file found in \${INPUT_PATH}" >&2
+    exit 1
+  fi
+  echo "\${f}"
+}
+
+has_video_stream() {
+  local src="\$1"
+  local v
+  v="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "\${src}" 2>/dev/null || true)"
+  [ -n "\${v}" ]
+}
+
+run_audio_filter() {
+  local src="\$1"
+  local filter="\$2"
+  local base ext ext_lc
+  base="$(basename "\${src%.*}")"
+  ext="\${src##*.}"
+  ext_lc="$(printf '%s' "\${ext}" | tr '[:upper:]' '[:lower:]')"
+
+  local args=(-y -hide_banner -loglevel warning -i "\${src}" -af "\${filter}")
+  if has_video_stream "\${src}"; then
+    args+=(-c:v copy)
+  fi
+
+  case "\${ext_lc}" in
+    mp3)  args+=(-c:a libmp3lame -b:a "\${AUDIO_BITRATE:-192k}") ;;
+    m4a|aac) args+=(-c:a aac -b:a "\${AUDIO_BITRATE:-192k}") ;;
+    opus) args+=(-c:a libopus -b:a "\${AUDIO_BITRATE:-128k}") ;;
+    ogg)  args+=(-c:a libvorbis -q:a 5) ;;
+    flac) args+=(-c:a flac) ;;
+    wav)  args+=(-c:a pcm_s16le) ;;
+    *)    args+=(-c:a aac -b:a "\${AUDIO_BITRATE:-192k}") ;;
+  esac
+
+  ffmpeg "\${args[@]}" "\${OUTPUT_DIR}/\${base}.\${ext}"
 }
 
 # Build chained atempo filters for speeds outside [0.5, 2.0]
@@ -2126,22 +2193,99 @@ case "\${OPERATION}" in
 
   normalize_audio)
     LUFS="\${EXTRA_PARAM:-\${DEFAULT_LUFS}}"
-    SRC="$(first_media_file)"
-    BASE="$(basename "\${SRC%.*}")"
-    EXT="\${SRC##*.}"
-    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
-      -af "loudnorm=I=\${LUFS}:TP=-1.5:LRA=11" \\
-      -c:v copy "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
+    while IFS= read -r -d '' SRC; do
+      echo "Normalizing loudness (\${LUFS} LUFS): \${SRC}"
+      run_audio_filter "\${SRC}" "loudnorm=I=\${LUFS}:TP=-1.5:LRA=11"
+    done < <(list_media_files)
+    ;;
+
+  boost_volume)
+    RAW="\${EXTRA_PARAM:-+10dB}"
+    RAW_LC="$(printf '%s' "\${RAW}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+    if [ "\${RAW_LC}" = "auto" ] || [ "\${RAW_LC}" = "auto_loudnorm" ]; then
+      FILTER="loudnorm=I=-14:TP=-1.5:LRA=11"
+      LABEL="auto loudnorm (-14 LUFS)"
+    elif [[ "\${RAW_LC}" =~ ^[0-9]+([.][0-9]+)?x$ ]]; then
+      MULT="\${RAW_LC%x}"
+      FILTER="volume=\${MULT},alimiter=limit=0.95"
+      LABEL="\${MULT}x + limiter"
+    elif [[ "\${RAW_LC}" =~ ^[-+]?[0-9]+([.][0-9]+)?db$ ]]; then
+      GAIN="\${RAW_LC%db}dB"
+      FILTER="volume=\${GAIN},alimiter=limit=0.95"
+      LABEL="\${GAIN} + limiter"
+    elif [[ "\${RAW_LC}" =~ ^[-+]?[0-9]+([.][0-9]+)?$ ]]; then
+      GAIN="\${RAW_LC}dB"
+      FILTER="volume=\${GAIN},alimiter=limit=0.95"
+      LABEL="\${GAIN} + limiter"
+    else
+      echo "Invalid volume boost value '\${RAW}'. Use e.g. +6dB, +10dB, +15dB, 2.0x, or auto." >&2
+      exit 1
+    fi
+    while IFS= read -r -d '' SRC; do
+      echo "Boosting volume (\${LABEL}): \${SRC}"
+      run_audio_filter "\${SRC}" "\${FILTER}"
+    done < <(list_media_files)
+    ;;
+
+  enhance_voice)
+    while IFS= read -r -d '' SRC; do
+      echo "Enhancing voice recording: \${SRC}"
+      run_audio_filter "\${SRC}" "highpass=f=80,afftdn=nf=-25,acompressor=threshold=-20dB:ratio=3:attack=5:release=80,loudnorm=I=-16:TP=-1.5:LRA=11"
+    done < <(list_media_files)
+    ;;
+
+  reduce_noise)
+    MODE="$(printf '%s' "\${EXTRA_PARAM:-medium}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+    case "\${MODE}" in
+      light)  NF="-18" ;;
+      medium|"") NF="-25" ;;
+      strong) NF="-35" ;;
+      *)
+        if [[ "\${MODE}" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; then
+          NF="\${MODE}"
+        else
+          echo "Unsupported noise reduction value '\${MODE}'. Use light, medium, strong, or a dB number like -30." >&2
+          exit 1
+        fi
+        ;;
+    esac
+    while IFS= read -r -d '' SRC; do
+      echo "Reducing background noise (nf=\${NF}): \${SRC}"
+      run_audio_filter "\${SRC}" "highpass=f=80,lowpass=f=12000,afftdn=nf=\${NF}"
+    done < <(list_media_files)
+    ;;
+
+  audio_fade)
+    FADE_SEC="\${EXTRA_PARAM:-2}"
+    while IFS= read -r -d '' SRC; do
+      DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "\${SRC}")"
+      OUT_START="$(awk -v d="\${DUR}" -v f="\${FADE_SEC}" 'BEGIN { s = d - f; if (s < 0) s = 0; printf "%.3f", s }')"
+      echo "Applying \${FADE_SEC}s fade-in/out: \${SRC}"
+      run_audio_filter "\${SRC}" "afade=t=in:st=0:d=\${FADE_SEC},afade=t=out:st=\${OUT_START}:d=\${FADE_SEC}"
+    done < <(list_media_files)
+    ;;
+
+  split_audio)
+    MINS="\${EXTRA_PARAM:-10}"
+    SEG_SEC="$(awk -v m="\${MINS}" 'BEGIN { s = (m + 0) * 60; if (s < 10) s = 60; printf "%d", s }')"
+    while IFS= read -r -d '' SRC; do
+      BASE="$(basename "\${SRC%.*}")"
+      EXT="\${SRC##*.}"
+      PART_DIR="\${OUTPUT_DIR}/\${BASE}"
+      mkdir -p "\${PART_DIR}"
+      echo "Splitting \${SRC} into \${SEG_SEC}s (\${MINS} min) parts..."
+      ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
+        -f segment -segment_time "\${SEG_SEC}" -segment_start_number 1 -c copy \\
+        "\${PART_DIR}/\${BASE}_part%02d.\${EXT}"
+    done < <(list_media_files)
     ;;
 
   remove_silence)
     THRESH="\${EXTRA_PARAM:--35dB}"
-    SRC="$(first_media_file)"
-    BASE="$(basename "\${SRC%.*}")"
-    EXT="\${SRC##*.}"
-    ffmpeg -y -hide_banner -loglevel warning -i "\${SRC}" \\
-      -af "silenceremove=start_periods=1:start_silence=0.3:start_threshold=\${THRESH}:stop_periods=-1:stop_silence=0.5:stop_threshold=\${THRESH}" \\
-      "\${OUTPUT_DIR}/\${BASE}.\${EXT}"
+    while IFS= read -r -d '' SRC; do
+      echo "Removing silence (\${THRESH}): \${SRC}"
+      run_audio_filter "\${SRC}" "silenceremove=start_periods=1:start_silence=0.3:start_threshold=\${THRESH}:stop_periods=-1:stop_silence=0.5:stop_threshold=\${THRESH}"
+    done < <(list_media_files)
     ;;
 
   add_watermark)

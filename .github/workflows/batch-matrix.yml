@@ -11,6 +11,13 @@ on:
           - convert_video
           - convert_audio
           - extract_audio
+          - boost_volume
+          - normalize_audio
+          - enhance_voice
+          - reduce_noise
+          - remove_silence
+          - audio_fade
+          - split_audio
           - extract_frames
           - inspect_metadata
       input_folder:
@@ -56,6 +63,11 @@ on:
         description: "Frame parameter (interval seconds, count, threshold, or COLSxROWS)"
         type: string
         default: "5"
+      audio_param:
+        description: "Audio op value: +10dB/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        required: false
+        type: string
+        default: "+10dB"
       output_delivery:
         description: "Where to publish the combined zip archive"
         type: choice
@@ -96,6 +108,7 @@ jobs:
       AUDIO_FORMAT: ${{ inputs.audio_format }}
       FRAME_MODE: ${{ inputs.frame_mode }}
       FRAME_VALUE: ${{ inputs.frame_value }}
+      AUDIO_PARAM: ${{ inputs.audio_param }}
       SKIP_PROCESSED: ${{ inputs.skip_processed }}
     steps:
       - uses: actions/checkout@v4
@@ -108,6 +121,7 @@ jobs:
             convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="${AUDIO_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
@@ -140,7 +154,7 @@ jobs:
             TO_PROCESS+=("$f")
           done < <(find "${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \
             | tr '\0' '\n' \
-            | grep -iE '\.(mp4|mov|mkv|webm|avi|mp3|wav|flac|m4a|ogg|opus)$' \
+            | grep -iE '\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \
             | sort \
             | tr '\n' '\0' || true)
 
@@ -191,6 +205,8 @@ jobs:
       AUDIO_BITRATE: "192k"
       AUDIO_SAMPLE_RATE: "48000"
       AUDIO_CHANNELS: "keep"
+      EXTRA_PARAM: ${{ inputs.audio_param }}
+      DEFAULT_LUFS: "-14"
       WEB_FASTSTART: "true"
       GIF_PALETTE: "true"
       GIF_FPS: "12"
@@ -214,18 +230,26 @@ jobs:
           chmod +x scripts/*.sh
           mkdir -p "output"
           SRC="${{ matrix.file }}"
-          if [ "${OP}" = "extract_frames" ]; then
-            ./scripts/extract_frames.sh "${SRC}" "output/frames"
-          elif [ "${OP}" = "inspect_metadata" ]; then
-            ./scripts/inspect_media.sh "${SRC}" "output"
-          else
-            ./scripts/convert_media.sh "${OP}" "${SRC}" "output"
-          fi
+          case "${OP}" in
+            extract_frames)
+              ./scripts/extract_frames.sh "${SRC}" "output/frames"
+              ;;
+            inspect_metadata)
+              ./scripts/inspect_media.sh "${SRC}" "output"
+              ;;
+            convert_video|convert_audio|extract_audio)
+              ./scripts/convert_media.sh "${OP}" "${SRC}" "output"
+              ;;
+            *)
+              ./scripts/extra_ops.sh "${OP}" "${SRC}" "output"
+              ;;
+          esac
 
           case "${OP}" in
             convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="${EXTRA_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
