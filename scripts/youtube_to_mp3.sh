@@ -163,7 +163,7 @@ if [ "${DID_SPLIT}" = "true" ] && [ "${PART_COUNT}" -gt 1 ]; then
   if [ "${ZIP_WHEN_SPLIT}" = "true" ]; then
     ARCHIVE="${OUTPUT_DIR}/${TITLE}.zip"
     ABS_ARCHIVE="$(realpath -m "${ARCHIVE}")"
-    (cd "${SPLIT_DIR}" && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip")
+    (cd "${SPLIT_DIR}" && zip -r -9 -q "${ABS_ARCHIVE}" . -x "*.zip")
     echo "Created split archive: ${ARCHIVE} (${PART_COUNT} parts)"
     if [ -n "${GITHUB_ENV:-}" ]; then
       echo "PUBLISH_PATH=${ARCHIVE}" >> "$GITHUB_ENV"

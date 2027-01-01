@@ -51,9 +51,36 @@ jobs:
 
       - name: Install FFmpeg
         if: steps.changed.outputs.count != '0'
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip
+          set -euo pipefail
+          MISSING=()
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || MISSING+=("ffmpeg")
+          command -v jq >/dev/null 2>&1 || MISSING+=("jq")
+          command -v zip >/dev/null 2>&1 || MISSING+=("zip")
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "Required tools already installed: ffmpeg jq zip"
+          else
+            echo "Installing missing tools: ${MISSING[*]}"
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=l
+            APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3..."
+              if timeout 120 sudo -E apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo -E apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"; then
+                echo "Installed ${MISSING[*]} successfully."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Failed to install ${MISSING[*]} after 3 attempts." >&2
+                exit 1
+              fi
+              echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+              sudo dpkg --configure -a || true
+              sleep 8
+            done
+          fi
 
       - name: Inspect and convert changed files
         if: steps.changed.outputs.count != '0'

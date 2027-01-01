@@ -21,9 +21,14 @@ on:
           - extract_frames
           - inspect_metadata
       input_folder:
-        description: "Folder containing media files"
+        description: "Folder containing media files (ignored if input_release_tag is set)"
         type: string
         default: "input"
+      input_release_tag:
+        description: "Optional GitHub Release tag to pull >25MB input file(s) from (e.g. inbox)"
+        required: false
+        type: string
+        default: ""
       video_format:
         description: "Target video format"
         type: choice
@@ -104,12 +109,14 @@ jobs:
     env:
       OP: ${{ inputs.operation }}
       INPUT_FOLDER: ${{ inputs.input_folder }}
+      INPUT_RELEASE_TAG: ${{ inputs.input_release_tag }}
       VIDEO_FORMAT: ${{ inputs.video_format }}
       AUDIO_FORMAT: ${{ inputs.audio_format }}
       FRAME_MODE: ${{ inputs.frame_mode }}
       FRAME_VALUE: ${{ inputs.frame_value }}
       AUDIO_PARAM: ${{ inputs.audio_param }}
       SKIP_PROCESSED: ${{ inputs.skip_processed }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,26 +144,46 @@ jobs:
           SKIPPED=0
           TOTAL=0
 
-          while IFS= read -r -d '' f; do
-            TOTAL=$((TOTAL + 1))
-            if [ "${SKIP_PROCESSED}" = "true" ]; then
-              SHA="$(git ls-tree HEAD -- "$f" | awk '{print $3}')"
-              if [ -z "${SHA}" ]; then
-                SHA="$(git hash-object -- "$f")"
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            echo "Discovering assets from GitHub Release tag '${INPUT_RELEASE_TAG}'..."
+            REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${INPUT_RELEASE_TAG}")"
+            while IFS= read -r item; do
+              [ -z "${item}" ] && continue
+              NAME="$(echo "${item}" | jq -r '.name')"
+              AID="$(echo "${item}" | jq -r '.id')"
+              TOTAL=$((TOTAL + 1))
+              if [ "${SKIP_PROCESSED}" = "true" ]; then
+                KEY="${OP}|${TARGET_KEY}|release:${INPUT_RELEASE_TAG}:${NAME}|${AID}"
+                if echo "${STATE_JSON}" | jq -e --arg k "${KEY}" 'has($k)' >/dev/null 2>&1; then
+                  echo "Skipping already processed release asset: ${NAME}"
+                  SKIPPED=$((SKIPPED + 1))
+                  continue
+                fi
               fi
-              KEY="${OP}|${TARGET_KEY}|${f}|${SHA}"
-              if echo "${STATE_JSON}" | jq -e --arg k "${KEY}" 'has($k)' >/dev/null 2>&1; then
-                echo "Skipping already processed: $f"
-                SKIPPED=$((SKIPPED + 1))
-                continue
+              TO_PROCESS+=("${NAME}")
+            done < <(echo "${REL_JSON}" | jq -c '.assets[] | select(.name | test("\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$"; "i"))' | sort)
+          else
+            while IFS= read -r -d '' f; do
+              TOTAL=$((TOTAL + 1))
+              if [ "${SKIP_PROCESSED}" = "true" ]; then
+                SHA="$(git ls-tree HEAD -- "$f" | awk '{print $3}')"
+                if [ -z "${SHA}" ]; then
+                  SHA="$(git hash-object -- "$f")"
+                fi
+                KEY="${OP}|${TARGET_KEY}|${f}|${SHA}"
+                if echo "${STATE_JSON}" | jq -e --arg k "${KEY}" 'has($k)' >/dev/null 2>&1; then
+                  echo "Skipping already processed: $f"
+                  SKIPPED=$((SKIPPED + 1))
+                  continue
+                fi
               fi
-            fi
-            TO_PROCESS+=("$f")
-          done < <(find "${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \
-            | tr '\0' '\n' \
-            | grep -iE '\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \
-            | sort \
-            | tr '\n' '\0' || true)
+              TO_PROCESS+=("$f")
+            done < <(find "${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \
+              | tr '\0' '\n' \
+              | grep -iE '\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \
+              | sort \
+              | tr '\n' '\0' || true)
+          fi
 
           if [ "${#TO_PROCESS[@]}" -gt 0 ]; then
             JSON="$(printf '%s\n' "${TO_PROCESS[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')"
@@ -194,6 +221,8 @@ jobs:
         file: ${{ fromJSON(needs.discover.outputs.files) }}
     env:
       OP: ${{ inputs.operation }}
+      INPUT_RELEASE_TAG: ${{ inputs.input_release_tag }}
+      GH_TOKEN: ${{ github.token }}
       VIDEO_FORMAT: ${{ inputs.video_format }}
       VIDEO_CODEC: "libx264"
       AUDIO_FORMAT: ${{ inputs.audio_format }}
@@ -222,14 +251,63 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
+          lfs: ${{ inputs.input_release_tag == '' }}
       - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq zip
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          MISSING=()
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || MISSING+=("ffmpeg")
+          command -v jq >/dev/null 2>&1 || MISSING+=("jq")
+          command -v zip >/dev/null 2>&1 || MISSING+=("zip")
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "Required tools already installed: ffmpeg jq zip"
+          else
+            echo "Installing missing tools: ${MISSING[*]}"
+            sleep $((RANDOM % 5))
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=l
+            APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3..."
+              if timeout 120 sudo -E apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo -E apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"; then
+                echo "Installed ${MISSING[*]} successfully."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Failed to install ${MISSING[*]} after 3 attempts." >&2
+                exit 1
+              fi
+              echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+              sudo dpkg --configure -a || true
+              sleep 8
+            done
+          fi
       - name: Run operation
         run: |
+          set -euo pipefail
           chmod +x scripts/*.sh
           mkdir -p "output"
-          SRC="${{ matrix.file }}"
+          ITEM="${{ matrix.file }}"
+          SOURCE_KIND="repo"
+          ASSET_ID=""
+
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            SOURCE_KIND="release"
+            mkdir -p _rel_in
+            ASSET_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${INPUT_RELEASE_TAG}" | jq -r --arg n "${ITEM}" '.assets[] | select(.name == $n) | .id' | head -n 1)"
+            if [ -z "${ASSET_ID}" ]; then
+              echo "Could not find asset '${ITEM}' in release '${INPUT_RELEASE_TAG}'." >&2
+              exit 1
+            fi
+            SRC="_rel_in/${ITEM}"
+            echo "Downloading release asset '${ITEM}' (id=${ASSET_ID})..."
+            gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" > "${SRC}"
+          else
+            SRC="${ITEM}"
+          fi
+
           case "${OP}" in
             extract_frames)
               ./scripts/extract_frames.sh "${SRC}" "output/frames"
@@ -253,14 +331,21 @@ jobs:
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
-          SHA="$(git ls-tree HEAD -- "${SRC}" | awk '{print $3}')"
-          if [ -z "${SHA}" ]; then
-            SHA="$(git hash-object -- "${SRC}")"
+
+          if [ "${SOURCE_KIND}" = "release" ]; then
+            SHA="${ASSET_ID}"
+            KEY="${OP}|${TARGET_KEY}|release:${INPUT_RELEASE_TAG}:${ITEM}|${ASSET_ID}"
+          else
+            SHA="$(git ls-tree HEAD -- "${SRC}" | awk '{print $3}')"
+            if [ -z "${SHA}" ]; then
+              SHA="$(git hash-object -- "${SRC}")"
+            fi
+            KEY="${OP}|${TARGET_KEY}|${SRC}|${SHA}"
           fi
-          KEY="${OP}|${TARGET_KEY}|${SRC}|${SHA}"
+
           mkdir -p _done
-          jq -n --arg key "${KEY}" --arg file "${SRC}" --arg sha "${SHA}" --arg op "${OP}" \
-            '{key: $key, file: $file, sha: $sha, op: $op}' > "_done/entry-${{ strategy.job-index }}.json"
+          jq -n --arg key "${KEY}" --arg file "${ITEM}" --arg sha "${SHA}" --arg op "${OP}" --arg src "${SOURCE_KIND}" --arg aid "${ASSET_ID}" \
+            '{key: $key, file: $file, sha: $sha, op: $op, source: $src, asset_id: $aid}' > "_done/entry-${{ strategy.job-index }}.json"
       - name: Stage worker output
         uses: actions/upload-artifact@v4
         with:
@@ -311,8 +396,31 @@ jobs:
       - name: Create combined zip archive
         run: |
           set -euo pipefail
-          if ! command -v zip >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq zip
+          set -euo pipefail
+          MISSING=()
+          command -v zip >/dev/null 2>&1 || MISSING+=("zip")
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "Required tools already installed: zip"
+          else
+            echo "Installing missing tools: ${MISSING[*]}"
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=l
+            APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3..."
+              if timeout 120 sudo -E apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo -E apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"; then
+                echo "Installed ${MISSING[*]} successfully."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Failed to install ${MISSING[*]} after 3 attempts." >&2
+                exit 1
+              fi
+              echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+              sudo dpkg --configure -a || true
+              sleep 8
+            done
           fi
 
           mkdir -p "${OUTPUT_DIR}"
@@ -335,9 +443,11 @@ jobs:
           fi
 
           if [ "${OP}" = "extract_frames" ] && [ -d "_staging/frames" ]; then
-            (cd _staging/frames && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(du -sb _staging/frames | awk '{print $1}')"
+            (cd _staging/frames && zip -r -9 -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
           else
-            (cd _staging && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(find _staging -type f ! -name '.gitkeep' ! -name '*.zip' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+            (cd _staging && zip -r -9 -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
           fi
 
           if [ ! -s "${ABS_ARCHIVE}" ]; then
@@ -345,8 +455,10 @@ jobs:
             exit 1
           fi
 
+          ZIP_BYTES="$(stat -c%s "${ABS_ARCHIVE}")"
+          SIZE_REPORT="$(awk -v r="${RAW_BYTES}" -v z="${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }')"
           echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
-          echo "Created combined archive: ${ARCHIVE}"
+          echo "Created lossless zip (-9): ${ARCHIVE} (${SIZE_REPORT})"
 
           {
             echo "## Parallel Batch Summary"
@@ -354,7 +466,7 @@ jobs:
             echo "- **Operation:** \`${OP}\`"
             echo "- **Delivery:** \`${DELIVERY}\`"
             echo "- **After processing:** \`${AFTER_PROCESSING}\`"
-            echo "- **Published archive:** \`${ARCHIVE}\` ($(du -h "${ARCHIVE}" | awk '{print $1}'))"
+            echo "- **Published archive:** \`${ARCHIVE}\` (${SIZE_REPORT})"
             echo ""
             echo "### Included contents"
             echo ""
@@ -416,13 +528,20 @@ jobs:
             for rec in _done/entry-*.json; do
               KEY="$(jq -r '.key' "${rec}")"
               SRC_FILE="$(jq -r '.file' "${rec}")"
+              SRC_KIND="$(jq -r '.source // "repo"' "${rec}")"
+              ASSET_ID="$(jq -r '.asset_id // ""' "${rec}")"
               NEXT_STATE="$(mktemp)"
               jq --arg k "${KEY}" --arg ts "${NOW}" '.[$k] = $ts' "${TMP_STATE}" > "${NEXT_STATE}"
               mv "${NEXT_STATE}" "${TMP_STATE}"
 
-              if [ "${AFTER_PROCESSING}" = "delete_input" ] && [ -f "${SRC_FILE}" ]; then
-                echo "Deleting processed input file: ${SRC_FILE}"
-                git rm -f -- "${SRC_FILE}"
+              if [ "${AFTER_PROCESSING}" = "delete_input" ]; then
+                if [ "${SRC_KIND}" = "release" ] && [ -n "${ASSET_ID}" ]; then
+                  echo "Deleting processed release asset: ${SRC_FILE} (id=${ASSET_ID})"
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" </dev/null
+                elif [ -f "${SRC_FILE}" ]; then
+                  echo "Deleting processed input file: ${SRC_FILE}"
+                  git rm -f -- "${SRC_FILE}"
+                fi
               fi
             done
 

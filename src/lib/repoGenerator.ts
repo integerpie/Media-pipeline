@@ -9,6 +9,44 @@ function safeSlug(input: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+function buildUbuntuInstallBlock(packages: string[], indent: string, useJitter = false): string {
+  const missingChecks = packages
+    .map((pkg) => {
+      if (pkg === 'python3-pip') return `python3 -m pip --version >/dev/null 2>&1 || MISSING+=("python3-pip")`;
+      if (pkg === 'ffmpeg') return `command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || MISSING+=("ffmpeg")`;
+      return `command -v ${pkg} >/dev/null 2>&1 || MISSING+=("${pkg}")`;
+    })
+    .join('\n' + indent);
+
+  const jitterLine = useJitter ? `\n${indent}  sleep $((RANDOM % 5))` : '';
+  return `${indent}set -euo pipefail
+${indent}MISSING=()
+${indent}${missingChecks}
+${indent}if [ "\${#MISSING[@]}" -eq 0 ]; then
+${indent}  echo "Required tools already installed: ${packages.join(' ')}"
+${indent}else
+${indent}  echo "Installing missing tools: \${MISSING[*]}"${jitterLine}
+${indent}  export DEBIAN_FRONTEND=noninteractive
+${indent}  export NEEDRESTART_MODE=l
+${indent}  APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+${indent}  for attempt in 1 2 3; do
+${indent}    echo "apt-get attempt \${attempt}/3..."
+${indent}    if timeout 120 sudo -E apt-get "\${APT_OPTS[@]}" update && \\
+${indent}       timeout 180 sudo -E apt-get "\${APT_OPTS[@]}" install -y --no-install-recommends "\${MISSING[@]}"; then
+${indent}      echo "Installed \${MISSING[*]} successfully."
+${indent}      break
+${indent}    fi
+${indent}    if [ "\${attempt}" -eq 3 ]; then
+${indent}      echo "Failed to install \${MISSING[*]} after 3 attempts." >&2
+${indent}      exit 1
+${indent}    fi
+${indent}    echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+${indent}    sudo dpkg --configure -a || true
+${indent}    sleep 8
+${indent}  done
+${indent}fi`;
+}
+
 export function getEnabledOperations(config: WorkflowConfig): string[] {
   const ops = ['convert_video', 'convert_audio', 'extract_audio', 'extract_frames'];
   const e = config.extras;
@@ -97,11 +135,9 @@ function generateMainWorkflowYaml(config: WorkflowConfig): string {
     : '';
 
   const installExtraPkgs = config.extras.ytDlpSupport
-    ? `          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip curl python3-pip
+    ? `${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip', 'curl', 'python3-pip'], '          ')}
           python3 -m pip install --quiet --break-system-packages yt-dlp || true`
-    : `          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip curl`;
+    : buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip', 'curl'], '          ');
 
   const macInstall = config.extras.ytDlpSupport
     ? `          brew install ffmpeg jq zip yt-dlp`
@@ -110,9 +146,11 @@ function generateMainWorkflowYaml(config: WorkflowConfig): string {
   const installStep =
     config.runnerOs === 'macos-latest'
       ? `      - name: Install media tools (macOS)
+        timeout-minutes: 8
         run: |
 ${macInstall}`
       : `      - name: Install media tools (Ubuntu)
+        timeout-minutes: 8
         run: |
 ${installExtraPkgs}`;
 
@@ -137,6 +175,11 @@ ${indentList(ops)}
         required: false
         type: string
         default: "${inputDir}"
+      input_release_tag:
+        description: "Optional GitHub Release tag to pull >25MB input file(s) from (e.g. inbox)"
+        required: false
+        type: string
+        default: ""
 ${sourceUrlInput}      video_format:
         description: "Target video format (for video conversion)"
         required: false
@@ -290,6 +333,7 @@ ${permissionsBlock}jobs:
     env:
       OPERATION: \${{ inputs.operation || 'convert_video' }}
       INPUT_PATH: \${{ inputs.input_path || '${inputDir}' }}
+      INPUT_RELEASE_TAG: \${{ inputs.input_release_tag || '' }}
       OUTPUT_DIR: "${outputDir}"
       SOURCE_URL: \${{ inputs.source_url || '' }}
       VIDEO_FORMAT: \${{ inputs.video_format || '${safeVideoDefault}' }}
@@ -325,6 +369,7 @@ ${permissionsBlock}jobs:
       CLEANUP_INPUT: \${{ inputs.cleanup_input || 'false' }}
       DELIVERY: \${{ inputs.output_delivery || '${config.delivery}' }}
       ENABLE_YTDLP: "${config.extras.ytDlpSupport}"
+      GH_TOKEN: \${{ github.token }}
 
     steps:
       - name: Checkout repository
@@ -338,6 +383,20 @@ ${installStep}
         run: |
           chmod +x scripts/*.sh
           mkdir -p "\${OUTPUT_DIR}" "${inputDir}"
+
+      - name: Download input files from GitHub Release (if tag provided)
+        if: \${{ env.INPUT_RELEASE_TAG != '' }}
+        run: |
+          set -euo pipefail
+          rm -rf _release_input && mkdir -p _release_input
+          echo "Downloading assets from release tag '\${INPUT_RELEASE_TAG}'..."
+          gh release download "\${INPUT_RELEASE_TAG}" \\
+            --repo "\${GITHUB_REPOSITORY}" \\
+            --dir _release_input \\
+            --clobber
+          echo "Downloaded files:"
+          ls -lh _release_input
+          echo "INPUT_PATH=_release_input" >> "$GITHUB_ENV"
 
 ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provided)
         if: \${{ env.SOURCE_URL != '' }}
@@ -387,16 +446,21 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
       - name: Package zip archive (optional)
         if: \${{ env.ZIP_OUTPUT == 'true' }}
         run: |
+          set -euo pipefail
           ARCHIVE="\${OUTPUT_DIR}/\${ZIP_BASE}.zip"
           ABS_ARCHIVE="$(realpath -m "\${ARCHIVE}")"
           if [ "\${OPERATION}" = "extract_frames" ] && [ -d "\${OUTPUT_DIR}/frames" ] && [ -n "$(find "\${OUTPUT_DIR}/frames" -type f)" ]; then
-            (cd "\${OUTPUT_DIR}/frames" && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip")
+            RAW_BYTES="$(du -sb "\${OUTPUT_DIR}/frames" | awk '{print $1}')"
+            (cd "\${OUTPUT_DIR}/frames" && zip -r -9 -q "\${ABS_ARCHIVE}" . -x "*.zip")
             echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
-            echo "Created frames archive: \${ARCHIVE}"
+            ZIP_BYTES="$(stat -c%s "\${ABS_ARCHIVE}")"
+            echo "Created lossless zip (-9): \${ARCHIVE} ($(awk -v r="\${RAW_BYTES}" -v z="\${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }'))"
           elif [ -d "\${OUTPUT_DIR}" ] && [ -n "$(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
-            (cd "\${OUTPUT_DIR}" && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(find "\${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip' -printf '%s\\n' | awk '{s+=$1} END {print s+0}')"
+            (cd "\${OUTPUT_DIR}" && zip -r -9 -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
-            echo "Created archive: \${ARCHIVE}"
+            ZIP_BYTES="$(stat -c%s "\${ABS_ARCHIVE}")"
+            echo "Created lossless zip (-9): \${ARCHIVE} ($(awk -v r="\${RAW_BYTES}" -v z="\${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }'))"
           fi
 
       - name: Generate job summary report
@@ -468,10 +532,25 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
             --title "Media Output: \${OPERATION} (#\${GITHUB_RUN_NUMBER})" \\
             --notes "Automated output generated by MediaFlow workflow."
 
-      - name: Cleanup input folder
+      - name: Cleanup input (folder or release assets)
         if: \${{ env.CLEANUP_INPUT == 'true' && env.SOURCE_URL == '' }}
         run: |
           set -euo pipefail
+          if [ -n "\${INPUT_RELEASE_TAG}" ]; then
+            echo "Deleting assets from input release '\${INPUT_RELEASE_TAG}'..."
+            REL_JSON="$(gh api "repos/\${GITHUB_REPOSITORY}/releases/tags/\${INPUT_RELEASE_TAG}")"
+            ASSET_COUNT="$(echo "\${REL_JSON}" | jq '.assets | length')"
+            if [ "\${ASSET_COUNT}" -gt 0 ]; then
+              while IFS= read -r aid; do
+                gh api -X DELETE "repos/\${GITHUB_REPOSITORY}/releases/assets/\${aid}" </dev/null
+              done < <(echo "\${REL_JSON}" | jq -r '.assets[].id')
+              echo "Removed \${ASSET_COUNT} asset(s) from release '\${INPUT_RELEASE_TAG}'."
+            else
+              echo "No assets left to remove in release '\${INPUT_RELEASE_TAG}'."
+            fi
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -560,9 +639,9 @@ jobs:
 
       - name: Install FFmpeg
         if: steps.changed.outputs.count != '0'
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip
+${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip'], '          ')}
 
       - name: Inspect and convert changed files
         if: steps.changed.outputs.count != '0'
@@ -636,9 +715,14 @@ on:
           - extract_frames
           - inspect_metadata
       input_folder:
-        description: "Folder containing media files"
+        description: "Folder containing media files (ignored if input_release_tag is set)"
         type: string
         default: "${inputDir}"
+      input_release_tag:
+        description: "Optional GitHub Release tag to pull >25MB input file(s) from (e.g. inbox)"
+        required: false
+        type: string
+        default: ""
       video_format:
         description: "Target video format"
         type: choice
@@ -707,12 +791,14 @@ jobs:
     env:
       OP: \${{ inputs.operation }}
       INPUT_FOLDER: \${{ inputs.input_folder }}
+      INPUT_RELEASE_TAG: \${{ inputs.input_release_tag }}
       VIDEO_FORMAT: \${{ inputs.video_format }}
       AUDIO_FORMAT: \${{ inputs.audio_format }}
       FRAME_MODE: \${{ inputs.frame_mode }}
       FRAME_VALUE: \${{ inputs.frame_value }}
       AUDIO_PARAM: \${{ inputs.audio_param }}
       SKIP_PROCESSED: \${{ inputs.skip_processed }}
+      GH_TOKEN: \${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -740,26 +826,46 @@ jobs:
           SKIPPED=0
           TOTAL=0
 
-          while IFS= read -r -d '' f; do
-            TOTAL=$((TOTAL + 1))
-            if [ "\${SKIP_PROCESSED}" = "true" ]; then
-              SHA="$(git ls-tree HEAD -- "$f" | awk '{print $3}')"
-              if [ -z "\${SHA}" ]; then
-                SHA="$(git hash-object -- "$f")"
+          if [ -n "\${INPUT_RELEASE_TAG}" ]; then
+            echo "Discovering assets from GitHub Release tag '\${INPUT_RELEASE_TAG}'..."
+            REL_JSON="$(gh api "repos/\${GITHUB_REPOSITORY}/releases/tags/\${INPUT_RELEASE_TAG}")"
+            while IFS= read -r item; do
+              [ -z "\${item}" ] && continue
+              NAME="$(echo "\${item}" | jq -r '.name')"
+              AID="$(echo "\${item}" | jq -r '.id')"
+              TOTAL=$((TOTAL + 1))
+              if [ "\${SKIP_PROCESSED}" = "true" ]; then
+                KEY="\${OP}|\${TARGET_KEY}|release:\${INPUT_RELEASE_TAG}:\${NAME}|\${AID}"
+                if echo "\${STATE_JSON}" | jq -e --arg k "\${KEY}" 'has($k)' >/dev/null 2>&1; then
+                  echo "Skipping already processed release asset: \${NAME}"
+                  SKIPPED=$((SKIPPED + 1))
+                  continue
+                fi
               fi
-              KEY="\${OP}|\${TARGET_KEY}|\${f}|\${SHA}"
-              if echo "\${STATE_JSON}" | jq -e --arg k "\${KEY}" 'has($k)' >/dev/null 2>&1; then
-                echo "Skipping already processed: $f"
-                SKIPPED=$((SKIPPED + 1))
-                continue
+              TO_PROCESS+=("\${NAME}")
+            done < <(echo "\${REL_JSON}" | jq -c '.assets[] | select(.name | test("\\\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$"; "i"))' | sort)
+          else
+            while IFS= read -r -d '' f; do
+              TOTAL=$((TOTAL + 1))
+              if [ "\${SKIP_PROCESSED}" = "true" ]; then
+                SHA="$(git ls-tree HEAD -- "$f" | awk '{print $3}')"
+                if [ -z "\${SHA}" ]; then
+                  SHA="$(git hash-object -- "$f")"
+                fi
+                KEY="\${OP}|\${TARGET_KEY}|\${f}|\${SHA}"
+                if echo "\${STATE_JSON}" | jq -e --arg k "\${KEY}" 'has($k)' >/dev/null 2>&1; then
+                  echo "Skipping already processed: $f"
+                  SKIPPED=$((SKIPPED + 1))
+                  continue
+                fi
               fi
-            fi
-            TO_PROCESS+=("$f")
-          done < <(find "\${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \\
-            | tr '\\0' '\\n' \\
-            | grep -iE '\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \\
-            | sort \\
-            | tr '\\n' '\\0' || true)
+              TO_PROCESS+=("$f")
+            done < <(find "\${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \\
+              | tr '\\0' '\\n' \\
+              | grep -iE '\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \\
+              | sort \\
+              | tr '\\n' '\\0' || true)
+          fi
 
           if [ "\${#TO_PROCESS[@]}" -gt 0 ]; then
             JSON="$(printf '%s\\n' "\${TO_PROCESS[@]}" | jq -R -s -c 'split("\\n") | map(select(length > 0))')"
@@ -797,6 +903,8 @@ jobs:
         file: \${{ fromJSON(needs.discover.outputs.files) }}
     env:
       OP: \${{ inputs.operation }}
+      INPUT_RELEASE_TAG: \${{ inputs.input_release_tag }}
+      GH_TOKEN: \${{ github.token }}
       VIDEO_FORMAT: \${{ inputs.video_format }}
       VIDEO_CODEC: "${config.conversion.defaultVideoCodec}"
       AUDIO_FORMAT: \${{ inputs.audio_format }}
@@ -825,14 +933,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
+          lfs: \${{ inputs.input_release_tag == '' }}
       - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq zip
+        timeout-minutes: 8
+        run: |
+${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip'], '          ', true)}
       - name: Run operation
         run: |
+          set -euo pipefail
           chmod +x scripts/*.sh
           mkdir -p "${outputDir}"
-          SRC="\${{ matrix.file }}"
+          ITEM="\${{ matrix.file }}"
+          SOURCE_KIND="repo"
+          ASSET_ID=""
+
+          if [ -n "\${INPUT_RELEASE_TAG}" ]; then
+            SOURCE_KIND="release"
+            mkdir -p _rel_in
+            ASSET_ID="$(gh api "repos/\${GITHUB_REPOSITORY}/releases/tags/\${INPUT_RELEASE_TAG}" | jq -r --arg n "\${ITEM}" '.assets[] | select(.name == $n) | .id' | head -n 1)"
+            if [ -z "\${ASSET_ID}" ]; then
+              echo "Could not find asset '\${ITEM}' in release '\${INPUT_RELEASE_TAG}'." >&2
+              exit 1
+            fi
+            SRC="_rel_in/\${ITEM}"
+            echo "Downloading release asset '\${ITEM}' (id=\${ASSET_ID})..."
+            gh api -H "Accept: application/octet-stream" "repos/\${GITHUB_REPOSITORY}/releases/assets/\${ASSET_ID}" > "\${SRC}"
+          else
+            SRC="\${ITEM}"
+          fi
+
           case "\${OP}" in
             extract_frames)
               ./scripts/extract_frames.sh "\${SRC}" "${outputDir}/frames"
@@ -856,14 +985,21 @@ jobs:
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
-          SHA="$(git ls-tree HEAD -- "\${SRC}" | awk '{print $3}')"
-          if [ -z "\${SHA}" ]; then
-            SHA="$(git hash-object -- "\${SRC}")"
+
+          if [ "\${SOURCE_KIND}" = "release" ]; then
+            SHA="\${ASSET_ID}"
+            KEY="\${OP}|\${TARGET_KEY}|release:\${INPUT_RELEASE_TAG}:\${ITEM}|\${ASSET_ID}"
+          else
+            SHA="$(git ls-tree HEAD -- "\${SRC}" | awk '{print $3}')"
+            if [ -z "\${SHA}" ]; then
+              SHA="$(git hash-object -- "\${SRC}")"
+            fi
+            KEY="\${OP}|\${TARGET_KEY}|\${SRC}|\${SHA}"
           fi
-          KEY="\${OP}|\${TARGET_KEY}|\${SRC}|\${SHA}"
+
           mkdir -p _done
-          jq -n --arg key "\${KEY}" --arg file "\${SRC}" --arg sha "\${SHA}" --arg op "\${OP}" \\
-            '{key: $key, file: $file, sha: $sha, op: $op}' > "_done/entry-\${{ strategy.job-index }}.json"
+          jq -n --arg key "\${KEY}" --arg file "\${ITEM}" --arg sha "\${SHA}" --arg op "\${OP}" --arg src "\${SOURCE_KIND}" --arg aid "\${ASSET_ID}" \\
+            '{key: $key, file: $file, sha: $sha, op: $op, source: $src, asset_id: $aid}' > "_done/entry-\${{ strategy.job-index }}.json"
       - name: Stage worker output
         uses: actions/upload-artifact@v4
         with:
@@ -914,9 +1050,7 @@ jobs:
       - name: Create combined zip archive
         run: |
           set -euo pipefail
-          if ! command -v zip >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq zip
-          fi
+${buildUbuntuInstallBlock(['zip'], '          ')}
 
           mkdir -p "\${OUTPUT_DIR}"
           ZIP_NAME="\${OP}-batch-run-\${GITHUB_RUN_NUMBER}.zip"
@@ -938,9 +1072,11 @@ jobs:
           fi
 
           if [ "\${OP}" = "extract_frames" ] && [ -d "_staging/frames" ]; then
-            (cd _staging/frames && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(du -sb _staging/frames | awk '{print $1}')"
+            (cd _staging/frames && zip -r -9 -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
           else
-            (cd _staging && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(find _staging -type f ! -name '.gitkeep' ! -name '*.zip' -printf '%s\\n' | awk '{s+=$1} END {print s+0}')"
+            (cd _staging && zip -r -9 -q "\${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
           fi
 
           if [ ! -s "\${ABS_ARCHIVE}" ]; then
@@ -948,8 +1084,10 @@ jobs:
             exit 1
           fi
 
+          ZIP_BYTES="$(stat -c%s "\${ABS_ARCHIVE}")"
+          SIZE_REPORT="$(awk -v r="\${RAW_BYTES}" -v z="\${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }')"
           echo "ARCHIVE_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"
-          echo "Created combined archive: \${ARCHIVE}"
+          echo "Created lossless zip (-9): \${ARCHIVE} (\${SIZE_REPORT})"
 
           {
             echo "## Parallel Batch Summary"
@@ -957,7 +1095,7 @@ jobs:
             echo "- **Operation:** \\\`\${OP}\\\`"
             echo "- **Delivery:** \\\`\${DELIVERY}\\\`"
             echo "- **After processing:** \\\`\${AFTER_PROCESSING}\\\`"
-            echo "- **Published archive:** \\\`\${ARCHIVE}\\\` ($(du -h "\${ARCHIVE}" | awk '{print $1}'))"
+            echo "- **Published archive:** \\\`\${ARCHIVE}\\\` (\${SIZE_REPORT})"
             echo ""
             echo "### Included contents"
             echo ""
@@ -1019,13 +1157,20 @@ jobs:
             for rec in _done/entry-*.json; do
               KEY="$(jq -r '.key' "\${rec}")"
               SRC_FILE="$(jq -r '.file' "\${rec}")"
+              SRC_KIND="$(jq -r '.source // "repo"' "\${rec}")"
+              ASSET_ID="$(jq -r '.asset_id // ""' "\${rec}")"
               NEXT_STATE="$(mktemp)"
               jq --arg k "\${KEY}" --arg ts "\${NOW}" '.[$k] = $ts' "\${TMP_STATE}" > "\${NEXT_STATE}"
               mv "\${NEXT_STATE}" "\${TMP_STATE}"
 
-              if [ "\${AFTER_PROCESSING}" = "delete_input" ] && [ -f "\${SRC_FILE}" ]; then
-                echo "Deleting processed input file: \${SRC_FILE}"
-                git rm -f -- "\${SRC_FILE}"
+              if [ "\${AFTER_PROCESSING}" = "delete_input" ]; then
+                if [ "\${SRC_KIND}" = "release" ] && [ -n "\${ASSET_ID}" ]; then
+                  echo "Deleting processed release asset: \${SRC_FILE} (id=\${ASSET_ID})"
+                  gh api -X DELETE "repos/\${GITHUB_REPOSITORY}/releases/assets/\${ASSET_ID}" </dev/null
+                elif [ -f "\${SRC_FILE}" ]; then
+                  echo "Deleting processed input file: \${SRC_FILE}"
+                  git rm -f -- "\${SRC_FILE}"
+                fi
               fi
             done
 
@@ -1063,6 +1208,11 @@ on:
         required: false
         type: string
         default: ""
+      exclude_tag:
+        description: "Optional tag to protect from deletion (e.g. inbox release)"
+        required: false
+        type: string
+        default: "inbox"
       delete_git_tags:
         description: "Also delete git tags when deleting releases"
         required: false
@@ -1087,6 +1237,7 @@ jobs:
       GH_TOKEN: \${{ github.token }}
       MODE: \${{ inputs.mode }}
       TARGET_TAG: \${{ inputs.target_tag }}
+      EXCLUDE_TAG: \${{ inputs.exclude_tag }}
       DELETE_TAGS: \${{ inputs.delete_git_tags }}
       DRY_RUN: \${{ inputs.dry_run }}
 
@@ -1102,6 +1253,10 @@ jobs:
             MATCHED="$(echo "\${RELEASES_JSON}" | jq -c --arg t "\${TARGET_TAG}" '[.[] | select(.tag_name == $t or (.tag_name | startswith($t)))]')"
           else
             MATCHED="\${RELEASES_JSON}"
+          fi
+
+          if [ -n "\${EXCLUDE_TAG}" ]; then
+            MATCHED="$(echo "\${MATCHED}" | jq -c --arg e "\${EXCLUDE_TAG}" '[.[] | select(.tag_name != $e)]')"
           fi
 
           REL_COUNT="$(echo "\${MATCHED}" | jq 'length')"
@@ -1398,9 +1553,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install FFmpeg & latest yt-dlp
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip python3-pip
+${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip', 'python3-pip'], '          ')}
           python3 -m pip install --quiet --upgrade --break-system-packages "yt-dlp[default]"
           yt-dlp --version
 
@@ -1647,7 +1802,7 @@ if [ "\${DID_SPLIT}" = "true" ] && [ "\${PART_COUNT}" -gt 1 ]; then
   if [ "\${ZIP_WHEN_SPLIT}" = "true" ]; then
     ARCHIVE="\${OUTPUT_DIR}/\${TITLE}.zip"
     ABS_ARCHIVE="$(realpath -m "\${ARCHIVE}")"
-    (cd "\${SPLIT_DIR}" && zip -r -q "\${ABS_ARCHIVE}" . -x "*.zip")
+    (cd "\${SPLIT_DIR}" && zip -r -9 -q "\${ABS_ARCHIVE}" . -x "*.zip")
     echo "Created split archive: \${ARCHIVE} (\${PART_COUNT} parts)"
     if [ -n "\${GITHUB_ENV:-}" ]; then
       echo "PUBLISH_PATH=\${ARCHIVE}" >> "$GITHUB_ENV"

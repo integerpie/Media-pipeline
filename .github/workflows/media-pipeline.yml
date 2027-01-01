@@ -37,6 +37,11 @@ on:
         required: false
         type: string
         default: "input"
+      input_release_tag:
+        description: "Optional GitHub Release tag to pull >25MB input file(s) from (e.g. inbox)"
+        required: false
+        type: string
+        default: ""
       source_url:
         description: "Optional public HTTP(S) media URL to download before processing"
         required: false
@@ -204,6 +209,7 @@ jobs:
     env:
       OPERATION: ${{ inputs.operation || 'convert_video' }}
       INPUT_PATH: ${{ inputs.input_path || 'input' }}
+      INPUT_RELEASE_TAG: ${{ inputs.input_release_tag || '' }}
       OUTPUT_DIR: "output"
       SOURCE_URL: ${{ inputs.source_url || '' }}
       VIDEO_FORMAT: ${{ inputs.video_format || 'mp4' }}
@@ -239,6 +245,7 @@ jobs:
       CLEANUP_INPUT: ${{ inputs.cleanup_input || 'false' }}
       DELIVERY: ${{ inputs.output_delivery || 'artifact_and_commit' }}
       ENABLE_YTDLP: "false"
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout repository
@@ -247,14 +254,56 @@ jobs:
           lfs: true
 
       - name: Install media tools (Ubuntu)
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq zip curl
+          set -euo pipefail
+          MISSING=()
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || MISSING+=("ffmpeg")
+          command -v jq >/dev/null 2>&1 || MISSING+=("jq")
+          command -v zip >/dev/null 2>&1 || MISSING+=("zip")
+          command -v curl >/dev/null 2>&1 || MISSING+=("curl")
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "Required tools already installed: ffmpeg jq zip curl"
+          else
+            echo "Installing missing tools: ${MISSING[*]}"
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=l
+            APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3..."
+              if timeout 120 sudo -E apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo -E apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"; then
+                echo "Installed ${MISSING[*]} successfully."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Failed to install ${MISSING[*]} after 3 attempts." >&2
+                exit 1
+              fi
+              echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+              sudo dpkg --configure -a || true
+              sleep 8
+            done
+          fi
 
       - name: Prepare scripts & directories
         run: |
           chmod +x scripts/*.sh
           mkdir -p "${OUTPUT_DIR}" "input"
+
+      - name: Download input files from GitHub Release (if tag provided)
+        if: ${{ env.INPUT_RELEASE_TAG != '' }}
+        run: |
+          set -euo pipefail
+          rm -rf _release_input && mkdir -p _release_input
+          echo "Downloading assets from release tag '${INPUT_RELEASE_TAG}'..."
+          gh release download "${INPUT_RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir _release_input \
+            --clobber
+          echo "Downloaded files:"
+          ls -lh _release_input
+          echo "INPUT_PATH=_release_input" >> "$GITHUB_ENV"
 
       - name: Fetch remote media URL (if provided)
         if: ${{ env.SOURCE_URL != '' }}
@@ -304,16 +353,21 @@ jobs:
       - name: Package zip archive (optional)
         if: ${{ env.ZIP_OUTPUT == 'true' }}
         run: |
+          set -euo pipefail
           ARCHIVE="${OUTPUT_DIR}/${ZIP_BASE}.zip"
           ABS_ARCHIVE="$(realpath -m "${ARCHIVE}")"
           if [ "${OPERATION}" = "extract_frames" ] && [ -d "${OUTPUT_DIR}/frames" ] && [ -n "$(find "${OUTPUT_DIR}/frames" -type f)" ]; then
-            (cd "${OUTPUT_DIR}/frames" && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip")
+            RAW_BYTES="$(du -sb "${OUTPUT_DIR}/frames" | awk '{print $1}')"
+            (cd "${OUTPUT_DIR}/frames" && zip -r -9 -q "${ABS_ARCHIVE}" . -x "*.zip")
             echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
-            echo "Created frames archive: ${ARCHIVE}"
+            ZIP_BYTES="$(stat -c%s "${ABS_ARCHIVE}")"
+            echo "Created lossless zip (-9): ${ARCHIVE} ($(awk -v r="${RAW_BYTES}" -v z="${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }'))"
           elif [ -d "${OUTPUT_DIR}" ] && [ -n "$(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip')" ]; then
-            (cd "${OUTPUT_DIR}" && zip -r -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
+            RAW_BYTES="$(find "${OUTPUT_DIR}" -type f ! -name '.gitkeep' ! -name '*.zip' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+            (cd "${OUTPUT_DIR}" && zip -r -9 -q "${ABS_ARCHIVE}" . -x "*.zip" ".gitkeep")
             echo "ARCHIVE_PATH=${ARCHIVE}" >> "$GITHUB_ENV"
-            echo "Created archive: ${ARCHIVE}"
+            ZIP_BYTES="$(stat -c%s "${ABS_ARCHIVE}")"
+            echo "Created lossless zip (-9): ${ARCHIVE} ($(awk -v r="${RAW_BYTES}" -v z="${ZIP_BYTES}" 'BEGIN { printf "%.1fMB -> %.1fMB (%.1f%% smaller)", r/1048576, z/1048576, (r>0 ? (1-z/r)*100 : 0) }'))"
           fi
 
       - name: Generate job summary report
@@ -385,10 +439,25 @@ jobs:
             --title "Media Output: ${OPERATION} (#${GITHUB_RUN_NUMBER})" \
             --notes "Automated output generated by MediaFlow workflow."
 
-      - name: Cleanup input folder
+      - name: Cleanup input (folder or release assets)
         if: ${{ env.CLEANUP_INPUT == 'true' && env.SOURCE_URL == '' }}
         run: |
           set -euo pipefail
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            echo "Deleting assets from input release '${INPUT_RELEASE_TAG}'..."
+            REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${INPUT_RELEASE_TAG}")"
+            ASSET_COUNT="$(echo "${REL_JSON}" | jq '.assets | length')"
+            if [ "${ASSET_COUNT}" -gt 0 ]; then
+              while IFS= read -r aid; do
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${aid}" </dev/null
+              done < <(echo "${REL_JSON}" | jq -r '.assets[].id')
+              echo "Removed ${ASSET_COUNT} asset(s) from release '${INPUT_RELEASE_TAG}'."
+            else
+              echo "No assets left to remove in release '${INPUT_RELEASE_TAG}'."
+            fi
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 

@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ""
+      exclude_tag:
+        description: "Optional tag to protect from deletion (e.g. inbox release)"
+        required: false
+        type: string
+        default: "inbox"
       delete_git_tags:
         description: "Also delete git tags when deleting releases"
         required: false
@@ -40,6 +45,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       MODE: ${{ inputs.mode }}
       TARGET_TAG: ${{ inputs.target_tag }}
+      EXCLUDE_TAG: ${{ inputs.exclude_tag }}
       DELETE_TAGS: ${{ inputs.delete_git_tags }}
       DRY_RUN: ${{ inputs.dry_run }}
 
@@ -55,6 +61,10 @@ jobs:
             MATCHED="$(echo "${RELEASES_JSON}" | jq -c --arg t "${TARGET_TAG}" '[.[] | select(.tag_name == $t or (.tag_name | startswith($t)))]')"
           else
             MATCHED="${RELEASES_JSON}"
+          fi
+
+          if [ -n "${EXCLUDE_TAG}" ]; then
+            MATCHED="$(echo "${MATCHED}" | jq -c --arg e "${EXCLUDE_TAG}" '[.[] | select(.tag_name != $e)]')"
           fi
 
           REL_COUNT="$(echo "${MATCHED}" | jq 'length')"
