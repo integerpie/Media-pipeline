@@ -19,6 +19,7 @@ on:
           - audio_fade
           - split_audio
           - extract_frames
+          - compress_pdf
           - inspect_metadata
       input_folder:
         description: "Folder containing media files (ignored if input_release_tag is set)"
@@ -69,7 +70,7 @@ on:
         type: string
         default: "5"
       audio_param:
-        description: "Audio op value: 200%/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        description: "Op value: 200%/auto (boost_volume), extreme/strong/balanced/grayscale/high (compress_pdf), -14 (normalize), light/medium/strong (noise), sec (fade), mins (split)"
         required: false
         type: string
         default: "200%"
@@ -128,10 +129,18 @@ jobs:
             convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
-            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="${AUDIO_PARAM:-default}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio|compress_pdf) TARGET_KEY="${AUDIO_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
+
+          if [ "${OP}" = "compress_pdf" ]; then
+            JQ_EXT_RE='\.pdf$'
+            GREP_EXT_RE='\.pdf$'
+          else
+            JQ_EXT_RE='\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$'
+            GREP_EXT_RE='\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$'
+          fi
 
           STATE_FILE=".mediaflow/processed.json"
           if [ ! -f "${STATE_FILE}" ]; then
@@ -161,7 +170,7 @@ jobs:
                 fi
               fi
               TO_PROCESS+=("${NAME}")
-            done < <(echo "${REL_JSON}" | jq -c '.assets[] | select(.name | test("\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$"; "i"))' | sort)
+            done < <(echo "${REL_JSON}" | jq -c --arg re "${JQ_EXT_RE}" '.assets[] | select(.name | test($re; "i"))' | sort)
           else
             while IFS= read -r -d '' f; do
               TOTAL=$((TOTAL + 1))
@@ -180,7 +189,7 @@ jobs:
               TO_PROCESS+=("$f")
             done < <(find "${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \
               | tr '\0' '\n' \
-              | grep -iE '\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \
+              | grep -iE "${GREP_EXT_RE}" \
               | sort \
               | tr '\n' '\0' || true)
           fi
@@ -253,6 +262,7 @@ jobs:
         with:
           lfs: ${{ inputs.input_release_tag == '' }}
       - name: Install FFmpeg
+        if: ${{ inputs.operation != 'compress_pdf' }}
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -262,6 +272,39 @@ jobs:
           command -v zip >/dev/null 2>&1 || MISSING+=("zip")
           if [ "${#MISSING[@]}" -eq 0 ]; then
             echo "Required tools already installed: ffmpeg jq zip"
+          else
+            echo "Installing missing tools: ${MISSING[*]}"
+            sleep $((RANDOM % 5))
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=l
+            APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3..."
+              if timeout 120 sudo -E apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo -E apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"; then
+                echo "Installed ${MISSING[*]} successfully."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "Failed to install ${MISSING[*]} after 3 attempts." >&2
+                exit 1
+              fi
+              echo "apt-get stalled or failed; cleaning up and retrying in 8s..."
+              sudo dpkg --configure -a || true
+              sleep 8
+            done
+          fi
+      - name: Install Ghostscript (PDF compression)
+        if: ${{ inputs.operation == 'compress_pdf' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          MISSING=()
+          command -v gs >/dev/null 2>&1 || MISSING+=("ghostscript")
+          command -v jq >/dev/null 2>&1 || MISSING+=("jq")
+          command -v zip >/dev/null 2>&1 || MISSING+=("zip")
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "Required tools already installed: gs jq zip"
           else
             echo "Installing missing tools: ${MISSING[*]}"
             sleep $((RANDOM % 5))
@@ -315,6 +358,9 @@ jobs:
             inspect_metadata)
               ./scripts/inspect_media.sh "${SRC}" "output"
               ;;
+            compress_pdf)
+              ./scripts/compress_pdf.sh "${SRC}" "output"
+              ;;
             convert_video|convert_audio|extract_audio)
               ./scripts/convert_media.sh "${OP}" "${SRC}" "output"
               ;;
@@ -327,7 +373,7 @@ jobs:
             convert_video) TARGET_KEY="${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="${FRAME_MODE}:${FRAME_VALUE}" ;;
-            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="${EXTRA_PARAM:-default}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio|compress_pdf) TARGET_KEY="${EXTRA_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac

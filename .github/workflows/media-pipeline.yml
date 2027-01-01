@@ -33,6 +33,7 @@ on:
           - inspect_metadata
           - generate_waveform
           - generate_spectrogram
+          - compress_pdf
       input_path:
         description: "Input file or folder inside the repo"
         required: false
@@ -167,7 +168,7 @@ on:
         type: string
         default: ""
       extra_param:
-        description: "Extra arg (200%/auto for boost, output name for merge_audio, light/medium/strong for noise, sec for fade, mins for split, LUFS, MB, speed, SRT)"
+        description: "Extra arg (200%/auto boost, extreme/strong/balanced/grayscale PDF, merge name, noise, fade sec, split mins, LUFS, MB, speed, SRT)"
         required: false
         type: string
         default: ""
@@ -322,6 +323,9 @@ jobs:
               ;;
             inspect_metadata)
               ./scripts/inspect_media.sh "${INPUT_PATH}" "${OUTPUT_DIR}"
+              ;;
+            compress_pdf)
+              ./scripts/compress_pdf.sh "${INPUT_PATH}" "${OUTPUT_DIR}"
               ;;
             *)
               ./scripts/extra_ops.sh "${OPERATION}" "${INPUT_PATH}" "${OUTPUT_DIR}"

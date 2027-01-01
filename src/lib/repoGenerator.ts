@@ -63,6 +63,7 @@ export function getEnabledOperations(config: WorkflowConfig): string[] {
   if (e.metadataStrip) ops.push('strip_metadata');
   if (e.metadataReport) ops.push('inspect_metadata');
   if (e.waveformSpectrogram) ops.push('generate_waveform', 'generate_spectrogram');
+  ops.push('compress_pdf');
   return ops;
 }
 
@@ -287,7 +288,7 @@ ${indentList(audioFmts)}
         type: string
         default: "${config.frames.endTime}"
       extra_param:
-        description: "Extra arg (200%/auto for boost, output name for merge_audio, light/medium/strong for noise, sec for fade, mins for split, LUFS, MB, speed, SRT)"
+        description: "Extra arg (200%/auto boost, extreme/strong/balanced/grayscale PDF, merge name, noise, fade sec, split mins, LUFS, MB, speed, SRT)"
         required: false
         type: string
         default: ""
@@ -414,6 +415,9 @@ ${config.extras.remoteUrlFetch ? `      - name: Fetch remote media URL (if provi
               ;;
             inspect_metadata)
               ./scripts/inspect_media.sh "\${INPUT_PATH}" "\${OUTPUT_DIR}"
+              ;;
+            compress_pdf)
+              ./scripts/compress_pdf.sh "\${INPUT_PATH}" "\${OUTPUT_DIR}"
               ;;
             *)
               ./scripts/extra_ops.sh "\${OPERATION}" "\${INPUT_PATH}" "\${OUTPUT_DIR}"
@@ -713,6 +717,7 @@ on:
           - audio_fade
           - split_audio
           - extract_frames
+          - compress_pdf
           - inspect_metadata
       input_folder:
         description: "Folder containing media files (ignored if input_release_tag is set)"
@@ -751,7 +756,7 @@ ${config.conversion.enabledAudioFormats.map((f) => `          - ${f}`).join('\n'
         type: string
         default: "${defaultFrameValue(config)}"
       audio_param:
-        description: "Audio op value: 200%/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        description: "Op value: 200%/auto (boost_volume), extreme/strong/balanced/grayscale/high (compress_pdf), -14 (normalize), light/medium/strong (noise), sec (fade), mins (split)"
         required: false
         type: string
         default: "200%"
@@ -810,10 +815,18 @@ jobs:
             convert_video) TARGET_KEY="\${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="\${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="\${FRAME_MODE}:\${FRAME_VALUE}" ;;
-            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="\${AUDIO_PARAM:-default}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio|compress_pdf) TARGET_KEY="\${AUDIO_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
+
+          if [ "\${OP}" = "compress_pdf" ]; then
+            JQ_EXT_RE='\\.pdf$'
+            GREP_EXT_RE='\\.pdf$'
+          else
+            JQ_EXT_RE='\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$'
+            GREP_EXT_RE='\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$'
+          fi
 
           STATE_FILE=".mediaflow/processed.json"
           if [ ! -f "\${STATE_FILE}" ]; then
@@ -843,7 +856,7 @@ jobs:
                 fi
               fi
               TO_PROCESS+=("\${NAME}")
-            done < <(echo "\${REL_JSON}" | jq -c '.assets[] | select(.name | test("\\\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$"; "i"))' | sort)
+            done < <(echo "\${REL_JSON}" | jq -c --arg re "\${JQ_EXT_RE}" '.assets[] | select(.name | test($re; "i"))' | sort)
           else
             while IFS= read -r -d '' f; do
               TOTAL=$((TOTAL + 1))
@@ -862,7 +875,7 @@ jobs:
               TO_PROCESS+=("$f")
             done < <(find "\${INPUT_FOLDER}" -maxdepth 3 -type f -print0 \\
               | tr '\\0' '\\n' \\
-              | grep -iE '\\.(mp4|mov|mkv|webm|avi|m4v|mp3|wav|flac|m4a|aac|ogg|opus)$' \\
+              | grep -iE "\${GREP_EXT_RE}" \\
               | sort \\
               | tr '\\n' '\\0' || true)
           fi
@@ -935,9 +948,15 @@ jobs:
         with:
           lfs: \${{ inputs.input_release_tag == '' }}
       - name: Install FFmpeg
+        if: \${{ inputs.operation != 'compress_pdf' }}
         timeout-minutes: 8
         run: |
 ${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip'], '          ', true)}
+      - name: Install Ghostscript (PDF compression)
+        if: \${{ inputs.operation == 'compress_pdf' }}
+        timeout-minutes: 8
+        run: |
+${buildUbuntuInstallBlock(['gs', 'jq', 'zip'], '          ', true).replace('"gs"', '"ghostscript"')}
       - name: Run operation
         run: |
           set -euo pipefail
@@ -969,6 +988,9 @@ ${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip'], '          ', true)}
             inspect_metadata)
               ./scripts/inspect_media.sh "\${SRC}" "${outputDir}"
               ;;
+            compress_pdf)
+              ./scripts/compress_pdf.sh "\${SRC}" "${outputDir}"
+              ;;
             convert_video|convert_audio|extract_audio)
               ./scripts/convert_media.sh "\${OP}" "\${SRC}" "${outputDir}"
               ;;
@@ -981,7 +1003,7 @@ ${buildUbuntuInstallBlock(['ffmpeg', 'jq', 'zip'], '          ', true)}
             convert_video) TARGET_KEY="\${VIDEO_FORMAT}" ;;
             convert_audio|extract_audio) TARGET_KEY="\${AUDIO_FORMAT}" ;;
             extract_frames) TARGET_KEY="\${FRAME_MODE}:\${FRAME_VALUE}" ;;
-            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio) TARGET_KEY="\${EXTRA_PARAM:-default}" ;;
+            boost_volume|normalize_audio|enhance_voice|reduce_noise|remove_silence|audio_fade|split_audio|compress_pdf) TARGET_KEY="\${EXTRA_PARAM:-default}" ;;
             inspect_metadata) TARGET_KEY="meta" ;;
             *) TARGET_KEY="default" ;;
           esac
@@ -2647,6 +2669,159 @@ esac
 `;
 }
 
+function generateCompressPdfScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT_PATH="\${1:-input}"
+OUTPUT_DIR="\${2:-output}"
+RAW_PRESET="\${EXTRA_PARAM:-strong}"
+PRESET="$(printf '%s' "\${RAW_PRESET}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+
+mkdir -p "\${OUTPUT_DIR}"
+
+if ! command -v gs >/dev/null 2>&1; then
+  echo "Ghostscript not found — installing..."
+  export DEBIAN_FRONTEND=noninteractive
+  export NEEDRESTART_MODE=l
+  APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
+  for attempt in 1 2 3; do
+    if timeout 120 sudo -E apt-get "\${APT_OPTS[@]}" update && \\
+       timeout 180 sudo -E apt-get "\${APT_OPTS[@]}" install -y --no-install-recommends ghostscript; then
+      break
+    fi
+    if [ "\${attempt}" -eq 3 ]; then
+      echo "Failed to install Ghostscript after 3 attempts." >&2
+      exit 1
+    fi
+    sudo dpkg --configure -a || true
+    sleep 8
+  done
+fi
+
+GS_ARGS=()
+case "\${PRESET}" in
+  extreme|screen|max|72)
+    LABEL="extreme (72 DPI /screen)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/screen
+      -dColorImageDownsampleType=/Bicubic
+      -dColorImageResolution=72
+      -dGrayImageDownsampleType=/Bicubic
+      -dGrayImageResolution=72
+      -dMonoImageDownsampleType=/Subsample
+      -dMonoImageResolution=120
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+  strong|100|"")
+    LABEL="strong (100 DPI)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/ebook
+      -dColorImageDownsampleType=/Bicubic
+      -dColorImageResolution=100
+      -dGrayImageDownsampleType=/Bicubic
+      -dGrayImageResolution=100
+      -dMonoImageDownsampleType=/Subsample
+      -dMonoImageResolution=150
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+  balanced|ebook|150)
+    LABEL="balanced (150 DPI /ebook)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/ebook
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+  high|printer|300)
+    LABEL="high (300 DPI /printer)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/printer
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+  grayscale|gray|bw)
+    LABEL="grayscale (100 DPI B&W)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/ebook
+      -sColorConversionStrategy=Gray
+      -dProcessColorModel=/DeviceGray
+      -dColorImageDownsampleType=/Bicubic
+      -dColorImageResolution=100
+      -dGrayImageDownsampleType=/Bicubic
+      -dGrayImageResolution=100
+      -dMonoImageDownsampleType=/Subsample
+      -dMonoImageResolution=150
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+  *)
+    echo "Unrecognized PDF preset '\${RAW_PRESET}' — falling back to 'strong' (100 DPI). Valid: extreme, strong, balanced, grayscale, high."
+    LABEL="strong (100 DPI)"
+    GS_ARGS=(
+      -dPDFSETTINGS=/ebook
+      -dColorImageDownsampleType=/Bicubic
+      -dColorImageResolution=100
+      -dGrayImageDownsampleType=/Bicubic
+      -dGrayImageResolution=100
+      -dMonoImageDownsampleType=/Subsample
+      -dMonoImageResolution=150
+      -dDetectDuplicateImages=true
+      -dCompressFonts=true
+      -dSubsetFonts=true
+    )
+    ;;
+esac
+
+list_pdfs() {
+  if [ -f "\${INPUT_PATH}" ]; then
+    printf '%s\\0' "\${INPUT_PATH}"
+  else
+    find "\${INPUT_PATH}" -maxdepth 3 -type f -iname "*.pdf" -print0 | sort -z
+  fi
+}
+
+COUNT=0
+while IFS= read -r -d '' SRC; do
+  COUNT=$((COUNT + 1))
+  BASE="$(basename "\${SRC%.*}")"
+  OUT="\${OUTPUT_DIR}/\${BASE}.pdf"
+  TMP="$(mktemp --suffix=.pdf)"
+  BEFORE="$(stat -c%s "\${SRC}")"
+
+  echo "Compressing PDF [\${LABEL}]: \${SRC}"
+  gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dNOPAUSE -dQUIET -dBATCH -dSAFER \\
+    "\${GS_ARGS[@]}" -sOutputFile="\${TMP}" "\${SRC}"
+
+  AFTER="$(stat -c%s "\${TMP}")"
+  if [ "\${AFTER}" -lt "\${BEFORE}" ] && [ "\${AFTER}" -gt 0 ]; then
+    mv "\${TMP}" "\${OUT}"
+    echo "  Saved \${OUT}: $(awk -v b="\${BEFORE}" -v a="\${AFTER}" 'BEGIN { printf "%.2fMB -> %.2fMB (%.1f%% smaller)", b/1048576, a/1048576, (1 - a/b) * 100 }')"
+  else
+    rm -f "\${TMP}"
+    cp "\${SRC}" "\${OUT}"
+    echo "  Already optimal — kept original (\${OUT}, $(awk -v b="\${BEFORE}" 'BEGIN { printf "%.2fMB", b/1048576 }'))"
+  fi
+done < <(list_pdfs)
+
+if [ "\${COUNT}" -eq 0 ]; then
+  echo "No PDF files found in '\${INPUT_PATH}'." >&2
+  exit 1
+fi
+`;
+}
+
 function generateInspectScript(): string {
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -2900,6 +3075,13 @@ export function generateRepositoryFiles(config: WorkflowConfig): GeneratedFile[]
       content: generateInspectScript(),
       executable: true,
       description: 'Writes ffprobe JSON metadata and GitHub Step Summary Markdown tables.',
+    },
+    {
+      path: 'scripts/compress_pdf.sh',
+      language: 'bash',
+      content: generateCompressPdfScript(),
+      executable: true,
+      description: 'Compresses PDF files via Ghostscript with extreme, strong, balanced, high, and grayscale presets while keeping original filenames.',
     }
   );
 
