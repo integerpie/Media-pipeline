@@ -63,5 +63,7 @@
   "boost_volume|+10dB|release:inbox:261231.0047.mp3|982747882": "2027-01-01T08:56:05Z",
   "boost_volume|+10dB|release:inbox:261101.2030.mp3|982743046": "2027-01-01T08:56:05Z",
   "boost_volume|+10dB|release:inbox:261101.2031.mp3|982743124": "2027-01-01T08:56:05Z",
-  "boost_volume|+10dB|release:inbox:261101.2032.mp3|982743234": "2027-01-01T08:56:05Z"
+  "boost_volume|+10dB|release:inbox:261101.2032.mp3|982743234": "2027-01-01T08:56:05Z",
+  "extract_frames|interval:0.2|release:inbox:Screenrecorder-2026-12-31-23-48-16-599.mp4|982897413": "2027-01-01T09:31:44Z",
+  "extract_frames|interval:0.2|release:inbox:Screenrecorder-2026-12-31-19-57-52-207.mp4|982899224": "2027-01-01T09:31:44Z"
 }
