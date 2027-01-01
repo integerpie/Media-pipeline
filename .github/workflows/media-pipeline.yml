@@ -18,6 +18,7 @@ on:
           - compress_size
           - normalize_audio
           - boost_volume
+          - merge_audio
           - enhance_voice
           - reduce_noise
           - audio_fade
@@ -166,7 +167,7 @@ on:
         type: string
         default: ""
       extra_param:
-        description: "Extra arg (+10dB/auto for boost, light/medium/strong for noise, sec for fade, mins for split, LUFS, target MB, speed, or SRT)"
+        description: "Extra arg (200%/auto for boost, output name for merge_audio, light/medium/strong for noise, sec for fade, mins for split, LUFS, MB, speed, SRT)"
         required: false
         type: string
         default: ""

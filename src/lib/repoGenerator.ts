@@ -53,7 +53,7 @@ export function getEnabledOperations(config: WorkflowConfig): string[] {
   if (e.trim) ops.push('trim_clip');
   if (e.concat) ops.push('concat_videos');
   if (e.compressTargetSize) ops.push('compress_size');
-  if (e.loudnessNormalize) ops.push('normalize_audio', 'boost_volume', 'enhance_voice', 'reduce_noise', 'audio_fade', 'split_audio');
+  if (e.loudnessNormalize) ops.push('normalize_audio', 'boost_volume', 'merge_audio', 'enhance_voice', 'reduce_noise', 'audio_fade', 'split_audio');
   if (e.silenceRemove) ops.push('remove_silence');
   if (e.watermark) ops.push('add_watermark');
   if (e.subtitlesBurn) ops.push('burn_subtitles');
@@ -287,7 +287,7 @@ ${indentList(audioFmts)}
         type: string
         default: "${config.frames.endTime}"
       extra_param:
-        description: "Extra arg (+10dB/auto for boost, light/medium/strong for noise, sec for fade, mins for split, LUFS, target MB, speed, or SRT)"
+        description: "Extra arg (200%/auto for boost, output name for merge_audio, light/medium/strong for noise, sec for fade, mins for split, LUFS, MB, speed, SRT)"
         required: false
         type: string
         default: ""
@@ -751,10 +751,10 @@ ${config.conversion.enabledAudioFormats.map((f) => `          - ${f}`).join('\n'
         type: string
         default: "${defaultFrameValue(config)}"
       audio_param:
-        description: "Audio op value: +10dB/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        description: "Audio op value: 200%/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
         required: false
         type: string
-        default: "+10dB"
+        default: "200%"
       output_delivery:
         description: "Where to publish the combined zip archive"
         type: choice
@@ -2330,6 +2330,88 @@ case "\${OPERATION}" in
       -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 192k "\${OUTPUT_DIR}/merged.mp4"
     ;;
 
+  merge_audio)
+    AUDIO_FILES=()
+    while IFS= read -r -d '' f; do
+      AUDIO_FILES+=("\$f")
+    done < <(find "\${INPUT_PATH}" -maxdepth 3 -type f \\
+      \\( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.wav" -o -iname "*.flac" \\
+         -o -iname "*.aac" -o -iname "*.ogg" -o -iname "*.opus" \\) -print0 | sort -Vz)
+
+    COUNT="\${#AUDIO_FILES[@]}"
+    if [ "\${COUNT}" -lt 2 ]; then
+      echo "Need at least 2 audio files to merge in '\${INPUT_PATH}' (found \${COUNT})." >&2
+      exit 1
+    fi
+
+    RAW_NAME="\${EXTRA_PARAM:-merged}"
+    SAFE_NAME="$(printf '%s' "\${RAW_NAME}" | tr '/\\\\:"<>|*?' '_')"
+    OUT_EXT="$(printf '%s' "\${AUDIO_FORMAT:-mp3}" | tr '[:upper:]' '[:lower:]')"
+    case "\${OUT_EXT}" in
+      alac) OUT_EXT="m4a" ;;
+    esac
+    OUT_FILE="\${OUTPUT_DIR}/\${SAFE_NAME}.\${OUT_EXT}"
+
+    echo "Merging \${COUNT} audio file(s) in order -> \${OUT_FILE}:"
+    printf '  - %s\\n' "\${AUDIO_FILES[@]}"
+
+    # Try fast lossless stream copy when extensions match
+    FIRST_EXT="$(printf '%s' "\${AUDIO_FILES[0]##*.}" | tr '[:upper:]' '[:lower:]')"
+    SAME_EXT="true"
+    for f in "\${AUDIO_FILES[@]}"; do
+      CUR_EXT="$(printf '%s' "\${f##*.}" | tr '[:upper:]' '[:lower:]')"
+      if [ "\${CUR_EXT}" != "\${FIRST_EXT}" ]; then
+        SAME_EXT="false"
+        break
+      fi
+    done
+
+    COPIED="false"
+    if [ "\${SAME_EXT}" = "true" ] && [ "\${FIRST_EXT}" = "\${OUT_EXT}" ]; then
+      LIST_FILE="$(mktemp)"
+      : > "\${LIST_FILE}"
+      for f in "\${AUDIO_FILES[@]}"; do
+        ABS_F="$(realpath "\${f}")"
+        ESC_F="$(printf '%s' "\${ABS_F}" | sed "s/'/'\\\\\\\\''/g")"
+        printf "file '%s'\\n" "\${ESC_F}" >> "\${LIST_FILE}"
+      done
+      if ffmpeg -y -hide_banner -loglevel warning -f concat -safe 0 -i "\${LIST_FILE}" -c copy "\${OUT_FILE}"; then
+        COPIED="true"
+        echo "Merged losslessly with stream copy!"
+      fi
+      rm -f "\${LIST_FILE}"
+    fi
+
+    if [ "\${COPIED}" != "true" ]; then
+      echo "Re-encoding & concatenating to ensure seamless playback..."
+      FF_INPUTS=()
+      FILTER_PARTS=""
+      CONCAT_INPUTS=""
+      for i in "\${!AUDIO_FILES[@]}"; do
+        FF_INPUTS+=(-i "\${AUDIO_FILES[\$i]}")
+        FILTER_PARTS+="[\${i}:a]aresample=48000,aformat=channel_layouts=stereo[a\${i}];"
+        CONCAT_INPUTS+="[a\${i}]"
+      done
+      FILTER_COMPLEX="\${FILTER_PARTS}\${CONCAT_INPUTS}concat=n=\${COUNT}:v=0:a=1[outa]"
+
+      CODEC_ARGS=()
+      case "\${OUT_EXT}" in
+        mp3)  CODEC_ARGS=(-c:a libmp3lame -b:a "\${AUDIO_BITRATE:-192k}") ;;
+        m4a|aac) CODEC_ARGS=(-c:a aac -b:a "\${AUDIO_BITRATE:-192k}") ;;
+        opus) CODEC_ARGS=(-c:a libopus -b:a "\${AUDIO_BITRATE:-128k}") ;;
+        ogg)  CODEC_ARGS=(-c:a libvorbis -q:a 5) ;;
+        flac) CODEC_ARGS=(-c:a flac) ;;
+        wav)  CODEC_ARGS=(-c:a pcm_s16le) ;;
+        *)    CODEC_ARGS=(-c:a libmp3lame -b:a "\${AUDIO_BITRATE:-192k}") ;;
+      esac
+
+      ffmpeg -y -hide_banner -loglevel warning "\${FF_INPUTS[@]}" \\
+        -filter_complex "\${FILTER_COMPLEX}" -map "[outa]" \\
+        "\${CODEC_ARGS[@]}" "\${OUT_FILE}"
+    fi
+    echo "Created merged audio: \${OUT_FILE}"
+    ;;
+
   compress_size)
     SRC="$(first_media_file)"
     BASE="$(basename "\${SRC%.*}")"
@@ -2355,11 +2437,29 @@ case "\${OPERATION}" in
     ;;
 
   boost_volume)
-    RAW="\${EXTRA_PARAM:-+10dB}"
+    RAW="\${EXTRA_PARAM:-200%}"
     RAW_LC="$(printf '%s' "\${RAW}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
     if [ "\${RAW_LC}" = "auto" ] || [ "\${RAW_LC}" = "auto_loudnorm" ]; then
       FILTER="loudnorm=I=-14:TP=-1.5:LRA=11"
       LABEL="auto loudnorm (-14 LUFS)"
+    elif [[ "\${RAW_LC}" =~ ^[0-9]+([.][0-9]+)?%$ ]]; then
+      PCT="\${RAW_LC%\\%}"
+      MULT="$(awk -v p="\${PCT}" 'BEGIN { printf "%.3f", p / 100 }')"
+      if [ "$(awk -v m="\${MULT}" 'BEGIN { print (m > 0) ? 1 : 0 }')" != "1" ]; then
+        echo "Volume percentage must be greater than 0% (got '\${RAW}')." >&2
+        exit 1
+      fi
+      FILTER="volume=\${MULT},alimiter=limit=0.95"
+      LABEL="\${PCT}% (\${MULT}x) + limiter"
+    elif [[ "\${RAW_LC}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      PCT="\${RAW_LC}"
+      MULT="$(awk -v p="\${PCT}" 'BEGIN { printf "%.3f", p / 100 }')"
+      if [ "$(awk -v m="\${MULT}" 'BEGIN { print (m > 0) ? 1 : 0 }')" != "1" ]; then
+        echo "Volume percentage must be greater than 0% (got '\${RAW}')." >&2
+        exit 1
+      fi
+      FILTER="volume=\${MULT},alimiter=limit=0.95"
+      LABEL="\${PCT}% (\${MULT}x) + limiter"
     elif [[ "\${RAW_LC}" =~ ^[0-9]+([.][0-9]+)?x$ ]]; then
       MULT="\${RAW_LC%x}"
       FILTER="volume=\${MULT},alimiter=limit=0.95"
@@ -2368,12 +2468,8 @@ case "\${OPERATION}" in
       GAIN="\${RAW_LC%db}dB"
       FILTER="volume=\${GAIN},alimiter=limit=0.95"
       LABEL="\${GAIN} + limiter"
-    elif [[ "\${RAW_LC}" =~ ^[-+]?[0-9]+([.][0-9]+)?$ ]]; then
-      GAIN="\${RAW_LC}dB"
-      FILTER="volume=\${GAIN},alimiter=limit=0.95"
-      LABEL="\${GAIN} + limiter"
     else
-      echo "Invalid volume boost value '\${RAW}'. Use e.g. +6dB, +10dB, +15dB, 2.0x, or auto." >&2
+      echo "Invalid volume boost value '\${RAW}'. Use a percentage like 150%, 200%, 300%, or auto." >&2
       exit 1
     fi
     while IFS= read -r -d '' SRC; do

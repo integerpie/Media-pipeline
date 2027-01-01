@@ -69,10 +69,10 @@ on:
         type: string
         default: "5"
       audio_param:
-        description: "Audio op value: +10dB/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
+        description: "Audio op value: 200%/auto (boost_volume), -14 (normalize), light/medium/strong (reduce_noise), seconds (fade), mins (split)"
         required: false
         type: string
-        default: "+10dB"
+        default: "200%"
       output_delivery:
         description: "Where to publish the combined zip archive"
         type: choice
