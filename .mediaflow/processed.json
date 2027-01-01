@@ -65,5 +65,18 @@
   "boost_volume|+10dB|release:inbox:261101.2031.mp3|982743124": "2027-01-01T08:56:05Z",
   "boost_volume|+10dB|release:inbox:261101.2032.mp3|982743234": "2027-01-01T08:56:05Z",
   "extract_frames|interval:0.2|release:inbox:Screenrecorder-2026-12-31-23-48-16-599.mp4|982897413": "2027-01-01T09:31:44Z",
-  "extract_frames|interval:0.2|release:inbox:Screenrecorder-2026-12-31-19-57-52-207.mp4|982899224": "2027-01-01T09:31:44Z"
+  "extract_frames|interval:0.2|release:inbox:Screenrecorder-2026-12-31-19-57-52-207.mp4|982899224": "2027-01-01T09:31:44Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-19.pdf|984372660": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-20.pdf|984373850": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-30.pdf|984377890": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-31.pdf|984378235": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-29.pdf|984379645": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-21.pdf|984374373": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-22.pdf|984375295": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-23.pdf|984375704": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-24.pdf|984375964": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-25.pdf|984376833": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-26.pdf|984377127": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-27.pdf|984377397": "2027-01-01T15:20:25Z",
+  "compress_pdf|extreme|release:inbox:GameRoom-2026-12-28.pdf|984377669": "2027-01-01T15:20:25Z"
 }
